@@ -742,6 +742,9 @@ async def test_close_ticket_tells_the_client_why(ticket_service, db_session, rea
     jamais revenu ») reste dans le journal d'audit.
     """
     org, agency, service, counter, agent = await _world(db_session)
+    client = User(id="client-1", phone="+25779000000", role=UserRole.CLIENT, is_active=True, is_verified=True)
+    db_session.add(client)
+    await db_session.commit()
     ticket = await _new_ticket(ticket_service, agency, service, "client-1")
     await _call(ticket_service, org, agency, service, counter, agent)
     await _grace_ecoulee(db_session, ticket.id)

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from app.core.redis import close_redis
 from app.models.organization import Organization
@@ -30,29 +30,64 @@ async def redis_lifecycle():
 
 
 async def setup_review(db, *, mode='REVIEW_REQUIRED'):
-    org = Organization(name='review', slug=uuid.uuid4().hex, sector='other')
-    other = Organization(name='other review', slug=uuid.uuid4().hex, sector='other')
-    db.add_all([org, other]); await db.flush()
-    branch = Branch(name='test', slug=uuid.uuid4().hex, sector='other', org_id=org.id,
-                    is_open=True, opens_at='00:00', closes_at='23:59')
-    db.add(branch); await db.flush()
-    svc = Service(name='test', org_id=org.id, branch_id=branch.id)
-    client = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8))
-    agent = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                 role=UserRole.SUPERVISOR, org_id=org.id)
-    other_agent = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                       role=UserRole.SUPERVISOR, org_id=other.id)
-    ordinary = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                    role=UserRole.AGENT, org_id=org.id)
-    db.add_all([svc, client, agent, other_agent, ordinary]); await db.flush()
-    db.add(Employee(org_id=org.id, agency_id=branch.id, user_id=agent.id,
-                    role=UserRole.SUPERVISOR, status=EmployeeStatus.ACTIVE))
+    org_id = str(uuid.uuid4())
+    other_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    
+    await db.execute(text(
+        "INSERT INTO organizations (id, name, slug, sector, country, is_active, created_at, updated_at) "
+        "VALUES (:id1, 'review', :slug1, 'other', 'Burundi', true, :now, :now), "
+        "       (:id2, 'other review', :slug2, 'other', 'Burundi', true, :now, :now)"
+    ), {"id1": org_id, "slug1": uuid.uuid4().hex, "id2": other_id, "slug2": uuid.uuid4().hex, "now": now})
+
+    branch_id = str(uuid.uuid4())
+    await db.execute(text(
+        "INSERT INTO branches (id, org_id, name, slug, sector, country, is_active, is_open, opens_at, closes_at, created_at, updated_at) "
+        "VALUES (:b_id, :org_id, 'test', :slug, 'other', 'Burundi', true, true, '00:00', '23:59', :now, :now)"
+    ), {"b_id": branch_id, "org_id": org_id, "slug": uuid.uuid4().hex, "now": now})
+
+    svc_id = str(uuid.uuid4())
+    await db.execute(text(
+        "INSERT INTO services (id, org_id, branch_id, name, ticket_prefix, avg_duration_minutes, is_active, created_at, updated_at) "
+        "VALUES (:s_id, :org_id, :b_id, 'test', 'A', 5, true, :now, :now)"
+    ), {"s_id": svc_id, "org_id": org_id, "b_id": branch_id, "now": now})
+
+    client_id = str(uuid.uuid4())
+    agent_id = str(uuid.uuid4())
+    other_agent_id = str(uuid.uuid4())
+    ordinary_id = str(uuid.uuid4())
+
+    await db.execute(text(
+        "INSERT INTO users (id, phone, role, is_active, is_verified, created_at, updated_at) "
+        "VALUES (:c_id, :c_phone, 'client', true, true, :now, :now), "
+        "       (:a_id, :a_phone, 'supervisor', true, true, :now, :now), "
+        "       (:oa_id, :oa_phone, 'supervisor', true, true, :now, :now), "
+        "       (:ord_id, :ord_phone, 'agent', true, true, :now, :now)"
+    ), {
+        "c_id": client_id, "c_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
+        "a_id": agent_id, "a_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
+        "oa_id": other_agent_id, "oa_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
+        "ord_id": ordinary_id, "ord_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
+        "now": now
+    })
+
+    emp_id = str(uuid.uuid4())
+    await db.execute(text(
+        "INSERT INTO employees (id, org_id, agency_id, user_id, role, status, created_at, updated_at) "
+        "VALUES (:e_id, :org_id, :b_id, :agent_id, 'supervisor', 'active', :now, :now)"
+    ), {"e_id": emp_id, "org_id": org_id, "b_id": branch_id, "agent_id": agent_id, "now": now})
+
+    policy_id = str(uuid.uuid4())
     policy_config = config()
     policy_config['redis_unavailable'] = mode
-    db.add(AbusePolicy(org_id=org.id, service_id=svc.id, version=1,
-                       enabled=True, config=policy_config))
+    import json
+    await db.execute(text(
+        "INSERT INTO abuse_policies (id, org_id, service_id, version, enabled, config, created_at, updated_at) "
+        "VALUES (:p_id, :org_id, :s_id, 1, true, :config, :now, :now)"
+    ), {"p_id": policy_id, "org_id": org_id, "s_id": svc_id, "config": json.dumps(policy_config), "now": now})
+
     await db.commit()
-    ids = org.id, other.id, branch.id, svc.id, client.id, agent.id, other_agent.id, ordinary.id
+    ids = org_id, other_id, branch_id, svc_id, client_id, agent_id, other_agent_id, ordinary_id
     return ids
 
 
