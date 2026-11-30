@@ -59,10 +59,10 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
 
     await db.execute(text(
         "INSERT INTO users (id, phone, role, is_active, is_verified, created_at, updated_at) "
-        "VALUES (:c_id, :c_phone, 'client', true, true, :now, :now), "
-        "       (:a_id, :a_phone, 'supervisor', true, true, :now, :now), "
-        "       (:oa_id, :oa_phone, 'supervisor', true, true, :now, :now), "
-        "       (:ord_id, :ord_phone, 'agent', true, true, :now, :now)"
+        "VALUES (:c_id, :c_phone, 'CLIENT', true, true, :now, :now), "
+        "       (:a_id, :a_phone, 'SUPERVISOR', true, true, :now, :now), "
+        "       (:oa_id, :oa_phone, 'SUPERVISOR', true, true, :now, :now), "
+        "       (:ord_id, :ord_phone, 'AGENT', true, true, :now, :now)"
     ), {
         "c_id": client_id, "c_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
         "a_id": agent_id, "a_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
@@ -74,7 +74,7 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
     emp_id = str(uuid.uuid4())
     await db.execute(text(
         "INSERT INTO employees (id, org_id, agency_id, user_id, role, status, created_at, updated_at) "
-        "VALUES (:e_id, :org_id, :b_id, :agent_id, 'supervisor', 'active', :now, :now)"
+        "VALUES (:e_id, :org_id, :b_id, :agent_id, 'SUPERVISOR', 'active', :now, :now)"
     ), {"e_id": emp_id, "org_id": org_id, "b_id": branch_id, "agent_id": agent_id, "now": now})
 
     policy_id = str(uuid.uuid4())
