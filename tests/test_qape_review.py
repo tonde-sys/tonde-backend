@@ -73,9 +73,9 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
 
     emp_id = str(uuid.uuid4())
     await db.execute(text(
-        "INSERT INTO employees (id, org_id, agency_id, user_id, role, status, created_at, updated_at) "
-        "VALUES (:e_id, :org_id, :b_id, :agent_id, CAST(:e_role AS userrole), CAST(:e_status AS employeestatus), :now, :now)"
-    ), {"e_id": emp_id, "org_id": org_id, "b_id": branch_id, "agent_id": agent_id, "e_role": 'SUPERVISOR', "e_status": 'active', "now": now})
+        "INSERT INTO employees (id, org_id, agency_id, user_id, role, created_at, updated_at) "
+        "VALUES (:e_id, :org_id, :b_id, :agent_id, CAST(:e_role AS userrole), :now, :now)"
+    ), {"e_id": emp_id, "org_id": org_id, "b_id": branch_id, "agent_id": agent_id, "e_role": 'SUPERVISOR', "now": now})
 
     policy_id = str(uuid.uuid4())
     policy_config = config()
