@@ -46,6 +46,7 @@ from app.schemas.auth import (
     RegisterPhoneRequest, VerifyOtpRequest,
     RegisterEmailRequest, LoginEmailRequest,
     AuthResponse, UserInToken, RefreshResponse, MembershipInfo,
+    DeleteAccountRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -350,6 +351,29 @@ class AuthService:
         )
         user = result.scalar_one_or_none()
 
+        if user is None:
+            # Vérifier si cet email appartenait à un compte supprimé (anonymisé)
+            # afin de répondre avec un code métier explicite (Lot 1)
+            email_hash = hashlib.sha256(email.lower().strip().encode()).hexdigest()
+            deleted_result = await self.db.execute(
+                select(User).where(
+                    User.deleted_email_hash == email_hash,
+                    User.deleted_at.is_not(None),
+                )
+            )
+            deleted_user = deleted_result.scalar_one_or_none()
+            if deleted_user:
+                await self._audit_login(
+                    action=AuditAction.LOGIN_FAILED,
+                    email=email, ip=ip, user_agent=user_agent,
+                    user=deleted_user,
+                    reason="account_deleted",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_DELETED", "message": "Ce compte a été supprimé"},
+                )
+
         if not user or not verify_password(data.password, user.hashed_password or ""):
             await self._record_login_failure(email)
             await self._audit_login(
@@ -364,15 +388,18 @@ class AuthService:
             )
 
         if not user.is_active:
+            reason = "account_deleted" if user.deleted_at is not None else "account_disabled"
+            code = "ACCOUNT_DELETED" if user.deleted_at is not None else "ACCOUNT_DISABLED"
+            msg = "Ce compte a été supprimé" if user.deleted_at is not None else "Ce compte est désactivé"
             await self._audit_login(
                 action=AuditAction.LOGIN_FAILED,
                 email=email, ip=ip, user_agent=user_agent,
                 user=user,
-                reason="account_disabled",
+                reason=reason,
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "ACCOUNT_DISABLED", "message": "Ce compte est désactivé"},
+                detail={"code": code, "message": msg},
             )
 
         await self._clear_login_failures(email)
@@ -773,6 +800,15 @@ class AuthService:
                 detail={"code": "INVALID_REFRESH_TOKEN", "message": "Token de rafraîchissement invalide ou expiré"},
             )
 
+        # Si le compte a été supprimé, lever immédiatement ACCOUNT_DELETED plutôt que TOKEN_REVOKED
+        res_u = await self.db.execute(select(User).where(User.id == user_id))
+        user_opt = res_u.scalar_one_or_none()
+        if user_opt and user_opt.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "ACCOUNT_DELETED", "message": "Ce compte a été supprimé"},
+            )
+
         # Vérifier en DB que le token n'est pas révoqué
         token_hash = hashlib.sha256(refresh_token_str.encode()).hexdigest()
         result = await self.db.execute(
@@ -792,6 +828,11 @@ class AuthService:
         result = await self.db.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         if not user or not user.is_active:
+            if user and user.deleted_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_DELETED", "message": "Ce compte a été supprimé"},
+                )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"code": "ACCOUNT_DISABLED", "message": "Ce compte a été désactivé"},
@@ -1135,3 +1176,355 @@ class AuthService:
                 user.fcm_token = None
 
         await self.db.commit()
+
+    # ── Suppression et export de compte (Lot 1) ───────────────────────────────
+
+    async def _verify_otp_for_phone(self, phone: str, otp: str) -> None:
+        """
+        Valide l'OTP d'un utilisateur par téléphone lors d'une action sensible.
+
+        Protège contre les attaques par force brute (paliers de tentatives et blocage
+        temporaire) et contre l'utilisation de codes périmés.
+        """
+        blocked, seconds_left = await is_phone_blocked(phone)
+        if blocked:
+            minutes_left = (seconds_left + 59) // 60
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "PHONE_BLOCKED",
+                    "message": (
+                        f"Ce numéro est temporairement bloqué suite à trop de tentatives incorrectes. "
+                        f"Réessayez dans {minutes_left} minute(s)."
+                    ),
+                    "retry_after_seconds": seconds_left,
+                },
+            )
+
+        stored_otp = await get_otp(phone)
+        is_dev = settings.ENVIRONMENT == "development"
+
+        # En développement, DEV_OTP (123456) est accepté par convention si aucun OTP n'est en cache
+        if not stored_otp and not (is_dev and otp == DEV_OTP):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "OTP_EXPIRED",
+                    "message": "Le code OTP a expiré ou n'a pas été demandé. Veuillez renvoyer une demande de code.",
+                },
+            )
+
+        attempts = await increment_otp_attempts(phone)
+        if attempts > settings.OTP_MAX_ATTEMPTS:
+            await block_phone(phone)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "PHONE_BLOCKED",
+                    "message": "Trop de tentatives incorrectes. Ce numéro est bloqué pendant 15 minutes.",
+                    "retry_after_seconds": PHONE_BLOCK_SECONDS,
+                },
+            )
+
+        otp_valid = False
+        if is_dev and otp == DEV_OTP:
+            otp_valid = True
+        elif stored_otp and _hash_otp(otp) == stored_otp:
+            otp_valid = True
+
+        if not otp_valid:
+            remaining = settings.OTP_MAX_ATTEMPTS - attempts
+            if remaining > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "INVALID_OTP",
+                        "message": f"Code incorrect. Il vous reste {remaining} tentative(s).",
+                        "attempts_remaining": remaining,
+                    },
+                )
+            else:
+                await block_phone(phone)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "code": "PHONE_BLOCKED",
+                        "message": "Code incorrect. Numéro bloqué pendant 15 minutes.",
+                        "retry_after_seconds": PHONE_BLOCK_SECONDS,
+                    },
+                )
+
+        await delete_otp(phone)
+
+    async def delete_account(
+        self,
+        user: User,
+        data: DeleteAccountRequest,
+        *,
+        ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> dict:
+        """
+        Supprime le compte de l'utilisateur par anonymisation (Lot 1).
+
+        Pourquoi l'anonymisation plutôt qu'un DELETE SQL :
+        `tickets.user_id` porte une contrainte ForeignKey avec `ondelete="CASCADE"`.
+        Une suppression brute de la ligne utilisateur entraînerait la disparition en
+        cascade de tous ses tickets, faussant irrémédiablement l'historique d'accueil,
+        les rapports d'affluence et les indicateurs de performance des agences
+        (qui appartiennent à l'institution et non à l'individu).
+        En anonymisant les champs personnels et en désactivant le compte, l'intégrité
+        analytique de l'institution est préservée tout en respectant l'effacement RGPD.
+
+        Pourquoi une seule transaction SQL :
+        Si l'annulation de ticket, l'anonymisation du profil, le nettoyage des appareils
+        ou la révocation des jetons échouait à mi-parcours, l'utilisateur se retrouverait
+        dans un état incohérent (par exemple sans mot de passe mais avec ses appareils
+        toujours notifiés, ou avec un ticket fantôme bloquant un guichet). Tout doit
+        être validé ensemble ou annulé en bloc.
+        """
+        # Protection contre les clics accidentels ou appels non confirmés
+        if not data.confirm or data.confirm != "SUPPRIMER":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "CONFIRMATION_REQUIRED",
+                    "message": "Confirmation obligatoire : vous devez saisir exactement 'SUPPRIMER'.",
+                },
+            )
+
+        # Authentification renforcée : exige le mot de passe si existant, sinon l'OTP par SMS
+        if user.hashed_password:
+            if not data.password:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "PASSWORD_REQUIRED",
+                        "message": "Le mot de passe actuel est requis pour confirmer la suppression du compte.",
+                    },
+                )
+            if not verify_password(data.password, user.hashed_password):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={
+                        "code": "INVALID_PASSWORD",
+                        "message": "Mot de passe incorrect.",
+                    },
+                )
+        else:
+            if not data.otp:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "OTP_REQUIRED",
+                        "message": "Un code OTP est requis pour confirmer la suppression de ce compte.",
+                    },
+                )
+            if not user.phone:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "NO_PHONE_ASSOCIATED",
+                        "message": "Aucun numéro de téléphone n'est associé à ce compte pour la vérification OTP.",
+                    },
+                )
+            await self._verify_otp_for_phone(user.phone, data.otp)
+
+        # Annulation du ticket actif pour ne pas laisser un ticket orphelin dans la file Redis
+        from app.models.ticket import Ticket, TicketStatus, ACTIVE_STATUSES
+        from app.services.ticket_service import TicketService
+
+        result = await self.db.execute(
+            select(Ticket).where(
+                Ticket.user_id == user.id,
+                Ticket.status.in_(ACTIVE_STATUSES),
+            )
+        )
+        active_ticket = result.scalar_one_or_none()
+
+        if active_ticket:
+            ticket_service = TicketService(self.db)
+            if active_ticket.status == TicketStatus.WAITING:
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.CANCELLED,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+                await ticket_service._leave_queue(active_ticket)
+            elif active_ticket.status in (TicketStatus.ABSENT, TicketStatus.INCOMPLETE):
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.CANCELLED,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+            elif active_ticket.status == TicketStatus.CALLED:
+                # Évite d'abandonner un guichet en statut CALLED sans mise à jour d'état
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.ABSENT,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.CANCELLED,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+            elif active_ticket.status == TicketStatus.SERVING:
+                # Clôture propre du service interrompu
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.INCOMPLETE,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+                await ticket_service._transition(
+                    active_ticket,
+                    TicketStatus.CANCELLED,
+                    actor_id=user.id,
+                    actor_role=user.role.value,
+                )
+
+        now = datetime.now(timezone.utc)
+
+        # Calcul de l'empreinte non réversible pour refuser poliment une future connexion
+        # sans garder l'email en clair dans la table
+        if user.email:
+            user.deleted_email_hash = hashlib.sha256(user.email.lower().strip().encode()).hexdigest()
+
+        # Anonymisation irréversible des données d'identité
+        user.is_active = False
+        user.hashed_password = None
+        user.email = None
+        user.phone = None
+        user.name = "Compte supprimé"
+        user.photo_url = None
+        user.fcm_token = None
+        user.deleted_at = now
+        await self.db.flush()
+
+        # Suppression des appareils de notification pour ne plus leur acheminer de messages
+        await self.db.execute(
+            delete(UserDevice).where(UserDevice.user_id == user.id)
+        )
+
+        # Révocation immédiate de toutes les sessions actives (téléphones, tablettes, web)
+        revoked_count = await self._revoke_all_sessions(user.id)
+
+        # Enregistrement dans les logs d'audit pour traçabilité de conformité RGPD
+        audit_log = AuditLog(
+            org_id=user.org_id,
+            actor_id=user.id,
+            actor_role=user.role.value,
+            action=AuditAction.ACCOUNT_DELETED,
+            target_type="user",
+            target_id=user.id,
+            extra_data={
+                "reason": "user_deletion_request",
+                "revoked_sessions": revoked_count,
+                "had_active_ticket": active_ticket is not None,
+                "ip": ip,
+                "user_agent": user_agent,
+            },
+        )
+        self.db.add(audit_log)
+
+        # Clôture atomique de la transaction
+        await self.db.commit()
+
+        logger.info(f"Compte anonymisé avec succès : user_id={user.id}")
+        return {
+            "success": True,
+            "message": "Votre compte a été supprimé avec succès.",
+        }
+
+    async def export_user_data(self, user: User) -> dict:
+        """
+        Exporte les données personnelles du compte (droit à la portabilité).
+
+        Ne contient aucune donnée d'un tiers, aucun secret (mot de passe ou hash)
+        ni aucun jeton d'authentification ou de notification push.
+        """
+        from app.models.ticket import Ticket
+        from app.models.feedback import Feedback
+        from app.models.notification import Notification
+        from sqlalchemy import func
+
+        profile = {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "phone": user.phone,
+            "role": user.role.value,
+            "language": user.language,
+            "created_at": user.created_at.isoformat() if user.created_at else None,
+            "last_login": user.last_login.isoformat() if user.last_login else None,
+        }
+
+        # Restreint strictement aux tickets appartenant à cet utilisateur
+        ticket_res = await self.db.execute(
+            select(Ticket)
+            .where(Ticket.user_id == user.id)
+            .order_by(Ticket.created_at.desc())
+        )
+        tickets = [
+            {
+                "id": t.id,
+                "number": t.number,
+                "status": t.status.value,
+                "priority": t.priority.value,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
+                "called_at": t.called_at.isoformat() if t.called_at else None,
+                "served_at": t.served_at.isoformat() if t.served_at else None,
+                "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+                "cancelled_at": t.cancelled_at.isoformat() if t.cancelled_at else None,
+            }
+            for t in ticket_res.scalars().all()
+        ]
+
+        # Restreint strictement aux retours soumis par cet utilisateur
+        fb_res = await self.db.execute(
+            select(Feedback)
+            .where(Feedback.user_id == user.id)
+            .order_by(Feedback.created_at.desc())
+        )
+        feedbacks = [
+            {
+                "id": f.id,
+                "category": f.category.value if hasattr(f.category, "value") else str(f.category),
+                "rating": f.rating,
+                "message": f.message,
+                "status": f.status.value if hasattr(f.status, "value") else str(f.status),
+                "created_at": f.created_at.isoformat() if f.created_at else None,
+            }
+            for f in fb_res.scalars().all()
+        ]
+
+        # Décompte total des notifications sans exposer les corps de messages pouvant être obsolètes
+        notif_count_res = await self.db.execute(
+            select(func.count(Notification.id)).where(Notification.user_id == user.id)
+        )
+        notifications_count = notif_count_res.scalar() or 0
+
+        # Traçabilité de l'export dans audit_logs
+        audit_log = AuditLog(
+            org_id=user.org_id,
+            actor_id=user.id,
+            actor_role=user.role.value,
+            action=AuditAction.ACCOUNT_EXPORTED,
+            target_type="user",
+            target_id=user.id,
+            extra_data={"tickets_count": len(tickets), "feedbacks_count": len(feedbacks)},
+        )
+        self.db.add(audit_log)
+        await self.db.commit()
+
+        return {
+            "profile": profile,
+            "tickets": tickets,
+            "feedbacks": feedbacks,
+            "notifications_count": notifications_count,
+        }

@@ -254,6 +254,60 @@ class FcmTokenRequest(BaseModel):
         return v
 
 
+# ── Suppression et export de compte (Lot 1) ──────────────────────────────────
+class DeleteAccountRequest(BaseModel):
+    """
+    Corps pour DELETE /api/v1/auth/me.
+
+    `confirm` est obligatoire (doit valoir exactement "SUPPRIMER") pour
+    empêcher tout appel accidentel.
+    L'authentification exige `password` si le compte possède un mot de passe,
+    ou `otp` si le compte a été créé par SMS sans mot de passe.
+    """
+    confirm: str | None = None
+    password: str | None = None
+    otp: str | None = None
+
+
+class ExportedTicketItem(BaseModel):
+    id: str
+    number: str
+    status: str
+    priority: str
+    created_at: str
+    called_at: str | None = None
+    served_at: str | None = None
+    completed_at: str | None = None
+    cancelled_at: str | None = None
+
+
+class ExportedFeedbackItem(BaseModel):
+    id: str
+    category: str
+    rating: int | None = None
+    message: str | None = None
+    status: str
+    created_at: str
+
+
+class ExportedProfile(BaseModel):
+    id: str
+    name: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    role: str
+    language: str
+    created_at: str
+    last_login: str | None = None
+
+
+class UserDataExport(BaseModel):
+    profile: ExportedProfile
+    tickets: list[ExportedTicketItem] = []
+    feedbacks: list[ExportedFeedbackItem] = []
+    notifications_count: int = 0
+
+
 # ── Réponse erreur standard ───────────────────────────────────────────────────
 class ErrorResponse(BaseModel):
     success: bool = False

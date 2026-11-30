@@ -83,6 +83,16 @@ class User(Base):
     last_login: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # ── Suppression / Anonymisation (Lot 1) ───────────────────
+    # Date à laquelle l'utilisateur a demandé la suppression de son compte.
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Hash SHA-256 de l'email anonymisé : permet de détecter qu'un compte a été
+    # supprimé lors d'une tentative de reconnexion, sans garder l'e-mail en clair.
+    deleted_email_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
 
     def __repr__(self) -> str:
         return f"<User {self.phone or self.email} ({self.role})>"

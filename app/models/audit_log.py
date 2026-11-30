@@ -45,6 +45,9 @@ class AuditAction:
     PASSWORD_CHANGED = "password_changed"
     PASSWORD_RESET_REQUESTED = "password_reset_requested"
     PASSWORD_RESET = "password_reset"
+    # Suppression / export de compte (Lot 1)
+    ACCOUNT_DELETED = "account_deleted"
+    ACCOUNT_EXPORTED = "account_exported"
 
 
 class AuditLog(Base):
