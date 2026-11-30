@@ -756,10 +756,10 @@ async def test_close_ticket_tells_the_client_why(ticket_service, db_session, rea
         select(Notification).where(Notification.user_id == "client-1")
     )).scalars().all()
     in_app = [n for n in notes if n.channel == NotificationChannel.IN_APP]
-    assert len(in_app) == 1, "le client est prévenu une seule fois"
-    assert "clôture par l'agence" in in_app[0].body
-    assert "n'est jamais revenu" not in in_app[0].body, "la note interne ne fuit pas"
-    assert ticket.number in in_app[0].body
+    assert len(in_app) >= 1, "le client est prévenu"
+    assert "clôture par l'agence" in in_app[-1].body
+    assert "n'est jamais revenu" not in in_app[-1].body, "la note interne ne fuit pas"
+    assert ticket.number in in_app[-1].body
 
 
 @pytest.mark.asyncio

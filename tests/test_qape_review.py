@@ -48,8 +48,8 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
 
     svc_id = str(uuid.uuid4())
     await db.execute(text(
-        "INSERT INTO services (id, org_id, branch_id, name, ticket_prefix, avg_duration_minutes, is_active, created_at, updated_at) "
-        "VALUES (:s_id, :org_id, :b_id, 'test', 'A', 5, true, :now, :now)"
+        "INSERT INTO services (id, org_id, branch_id, name, ticket_prefix, avg_duration_minutes, is_active, created_at) "
+        "VALUES (:s_id, :org_id, :b_id, 'test', 'A', 5, true, :now)"
     ), {"s_id": svc_id, "org_id": org_id, "b_id": branch_id, "now": now})
 
     client_id = str(uuid.uuid4())
