@@ -23,6 +23,9 @@ fi
 if [ -n "${BOOTSTRAP_CONFIG_JSON:-}" ]; then
     echo "[entrypoint] bootstrap de l'organisation pilote..."
     printf '%s' "$BOOTSTRAP_CONFIG_JSON" > /tmp/tonde-bootstrap.json
+    # `set -e` interromprait le script avant le rm si le bootstrap échoue,
+    # laissant les mots de passe générés en clair dans le conteneur.
+    trap 'rm -f /tmp/tonde-bootstrap.json' EXIT
     if [ "${BOOTSTRAP_RESET_PASSWORDS:-false}" = "true" ]; then
         echo "[entrypoint] rotation des mots de passe depuis BOOTSTRAP_PASSWORDS_JSON..."
         python -m app.cli bootstrap --config /tmp/tonde-bootstrap.json --reset-passwords
@@ -30,6 +33,7 @@ if [ -n "${BOOTSTRAP_CONFIG_JSON:-}" ]; then
         python -m app.cli bootstrap --config /tmp/tonde-bootstrap.json
     fi
     rm -f /tmp/tonde-bootstrap.json
+    trap - EXIT
 fi
 
 # Docker Compose peut fournir sa propre commande (migrations + uvicorn).

@@ -10,12 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.middlewares import limiter
+from app.schemas.organization import PublicOrganizationResponse
 from app.services.public_service import PublicQueueService
 
 router = APIRouter()
 
 
-@router.get("/public/organizations", summary="Organisations actives (public — mobile)")
+@router.get(
+    "/public/organizations",
+    summary="Organisations actives (public — mobile)",
+    response_model=dict[str, bool | list[PublicOrganizationResponse]],
+)
 @limiter.limit("60/minute")
 async def list_public_organizations(
     request: Request,
@@ -29,7 +34,10 @@ async def list_public_organizations(
     chemin ne peuvent pas coexister, et la première déclarée gagne — la version
     publique serait silencieusement inatteignable.
 
-    Aucune donnée personnelle : ni e-mail, ni téléphone, ni code d'invitation.
+    Aucune donnée personnelle : ni code d'invitation, ni statistique d'usage.
+    Seul le bloc `support` (téléphone, WhatsApp, e-mail, horaires) est exposé :
+    l'institution le publie volontairement pour que le client puisse la joindre
+    (L6). Ce contrat est vérifié par `PublicOrganizationResponse`.
     """
     return {"success": True, "data": await PublicQueueService(db).list_organizations()}
 

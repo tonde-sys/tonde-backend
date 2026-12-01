@@ -97,6 +97,34 @@ class OrganizationListResponse(BaseModel):
     page_size: int
 
 
+# ── Découverte publique (mobile) ──────────────────────────────────────────────
+class PublicSupportResponse(BaseModel):
+    """Canaux de contact publiés par l'institution (L6), tous optionnels."""
+
+    phone: str | None = None
+    whatsapp: str | None = None
+    email: str | None = None
+    hours: str | None = None
+
+
+class PublicOrganizationResponse(BaseModel):
+    """
+    Contrat strict de `GET /public/organizations`.
+
+    Ces champs sont consommés par l'application mobile : aucun champ interne
+    (code d'invitation, statistiques, identifiants privés) ne doit fuir ici.
+    Le bloc `support` est volontairement public (L6), mais contracté pour que
+    l'ajout d'un champ ne casse pas silencieusement la forme de la réponse.
+    """
+
+    id: str
+    name: str
+    sector: str
+    city: str | None = None
+    logo_url: str | None = None
+    support: PublicSupportResponse
+
+
 # ── S2-08 : Join by Code ──────────────────────────────────────────────────────
 class JoinByCodeRequest(BaseModel):
     invitation_code: str

@@ -33,6 +33,15 @@ async def api(db_engine, real_redis, monkeypatch):
     from app.services import health_service
     from app.services.export_service import ExportService
 
+    # Le rate limiter HTTP (slowapi) compte par IP ; tous les tests partagent
+    # l'IP « testclient », donc le 5/minute de DELETE /auth/me renvoie 429 dès
+    # le sixième appel de la suite, indépendamment du comportement métier.
+    # On le neutralise dans CETTE fixture uniquement : les limitations métier
+    # (OTP, QAPE, feedback) ont leurs propres tests au niveau service, avec
+    # 429 explicite. La protection reste active en production.
+    from app.core.middlewares import limiter
+    monkeypatch.setattr(limiter, "enabled", False)
+
     factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
 
     async def override_get_db():

@@ -10,6 +10,7 @@ Flux secondaire :
   - refresh_token pour renouveler l'access token
 """
 import hashlib
+import hmac
 import logging
 import secrets
 from datetime import datetime, timezone, timedelta
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, select, update
 from fastapi import HTTPException, status
 
-from app.models.audit_log import AuditAction
+from app.models.audit_log import AuditLog, AuditAction
 from app.models.user import User
 from app.models.user_device import UserDevice
 from app.models.employee import Employee, EmployeeStatus
@@ -50,6 +51,31 @@ from app.schemas.auth import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _deleted_email_hmac(email: str) -> str:
+    """
+    Empreinte d'un email supprimé, calculée avec le secret serveur.
+
+    Un SHA-256 nu ne suffit pas : les emails ont un espace de recherche petit
+    et sont testables par dictionnaire. Le HMAC empêche de retrouver l'adresse
+    à partir de la colonne si la base est compromise. Le préfixe distingue le
+    nouveau format des anciens hashes SHA-256 déjà stockés.
+    """
+    digest = hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        email.lower().strip().encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"hmac:{digest}"
+
+
+def _deleted_email_candidates(email: str) -> list[str]:
+    """Formats acceptés à la lecture : HMAC courant + SHA-256 historique."""
+    return [
+        _deleted_email_hmac(email),
+        hashlib.sha256(email.lower().strip().encode()).hexdigest(),
+    ]
 
 
 class AuthService:
@@ -354,10 +380,9 @@ class AuthService:
         if user is None:
             # Vérifier si cet email appartenait à un compte supprimé (anonymisé)
             # afin de répondre avec un code métier explicite (Lot 1)
-            email_hash = hashlib.sha256(email.lower().strip().encode()).hexdigest()
             deleted_result = await self.db.execute(
                 select(User).where(
-                    User.deleted_email_hash == email_hash,
+                    User.deleted_email_hash.in_(_deleted_email_candidates(email)),
                     User.deleted_at.is_not(None),
                 )
             )
@@ -1331,8 +1356,8 @@ class AuthService:
             await self._verify_otp_for_phone(user.phone, data.otp)
 
         # Annulation du ticket actif pour ne pas laisser un ticket orphelin dans la file Redis
-        from app.models.ticket import Ticket, TicketStatus, ACTIVE_STATUSES
-        from app.services.ticket_service import TicketService
+        from app.models.ticket import Ticket, TicketStatus
+        from app.services.ticket_service import TicketService, ACTIVE_STATUSES
 
         result = await self.db.execute(
             select(Ticket).where(
@@ -1340,60 +1365,79 @@ class AuthService:
                 Ticket.status.in_(ACTIVE_STATUSES),
             )
         )
-        active_ticket = result.scalar_one_or_none()
+        # Un index unique partiel garantit normalement un seul ticket actif par
+        # utilisateur, mais des données héritées peuvent violer l'invariant.
+        # `scalar_one_or_none()` lèverait MultipleResultsFound et transformerait
+        # la suppression en 500 : on traite donc explicitement chaque ligne.
+        active_tickets = list(result.scalars().all())
 
-        if active_ticket:
+        if active_tickets:
             ticket_service = TicketService(self.db)
-            if active_ticket.status == TicketStatus.WAITING:
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.CANCELLED,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
-                await ticket_service._leave_queue(active_ticket)
-            elif active_ticket.status in (TicketStatus.ABSENT, TicketStatus.INCOMPLETE):
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.CANCELLED,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
-            elif active_ticket.status == TicketStatus.CALLED:
-                # Évite d'abandonner un guichet en statut CALLED sans mise à jour d'état
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.ABSENT,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.CANCELLED,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
-            elif active_ticket.status == TicketStatus.SERVING:
-                # Clôture propre du service interrompu
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.INCOMPLETE,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
-                await ticket_service._transition(
-                    active_ticket,
-                    TicketStatus.CANCELLED,
-                    actor_id=user.id,
-                    actor_role=user.role.value,
-                )
+
+            for ticket in active_tickets:
+                # Chaque état actif doit rejoindre CANCELLED par une transition
+                # autorisée par ALLOWED_TRANSITIONS (ticket.py). Une transition
+                # interdite ferait échouer toute la suppression en 400.
+                if ticket.status == TicketStatus.WAITING:
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
+                elif ticket.status == TicketStatus.CALLED:
+                    # CALLED → ABSENT → CANCELLED : le passage direct à CANCELLED
+                    # est interdit par la machine à états.
+                    await ticket_service._transition(
+                        ticket, TicketStatus.ABSENT,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
+                elif ticket.status == TicketStatus.SERVING:
+                    # Clôture propre du service interrompu.
+                    await ticket_service._transition(
+                        ticket, TicketStatus.INCOMPLETE,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
+                elif ticket.status == TicketStatus.ABSENT:
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
+                elif ticket.status == TicketStatus.TRANSFERRED:
+                    # TRANSFERRED n'a qu'une sortie : WAITING. On repasse par la
+                    # file avant d'annuler, pour ne pas bloquer le service cible.
+                    await ticket_service._transition(
+                        ticket, TicketStatus.WAITING,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
+                elif ticket.status == TicketStatus.INCOMPLETE:
+                    await ticket_service._transition(
+                        ticket, TicketStatus.CANCELLED,
+                        actor_id=user.id, actor_role=user.role.value,
+                    )
+                    await ticket_service._leave_queue(ticket)
 
         now = datetime.now(timezone.utc)
 
         # Calcul de l'empreinte non réversible pour refuser poliment une future connexion
         # sans garder l'email en clair dans la table
         if user.email:
-            user.deleted_email_hash = hashlib.sha256(user.email.lower().strip().encode()).hexdigest()
+            user.deleted_email_hash = _deleted_email_hmac(user.email)
 
         # Anonymisation irréversible des données d'identité
         user.is_active = False
@@ -1411,8 +1455,24 @@ class AuthService:
             delete(UserDevice).where(UserDevice.user_id == user.id)
         )
 
+        # Un agent ou superviseur qui supprime son compte laisserait sinon un
+        # rattachement ACTIF dans son organisation : les écrans de guichet et
+        # les listes de personnel continueraient à l'afficher comme disponible.
+        await self.db.execute(
+            update(Employee)
+            .where(
+                Employee.user_id == user.id,
+                Employee.status == EmployeeStatus.ACTIVE,
+            )
+            .values(status=EmployeeStatus.INACTIVE, updated_at=now)
+        )
+
         # Révocation immédiate de toutes les sessions actives (téléphones, tablettes, web)
         revoked_count = await self._revoke_all_sessions(user.id)
+
+        # Un jeton de réinitialisation encore valide permettrait de remettre un
+        # mot de passe sur le compte anonymisé et de le réactiver via la connexion.
+        await invalidate_password_reset_tokens(user.id)
 
         # Enregistrement dans les logs d'audit pour traçabilité de conformité RGPD
         audit_log = AuditLog(
@@ -1425,7 +1485,7 @@ class AuthService:
             extra_data={
                 "reason": "user_deletion_request",
                 "revoked_sessions": revoked_count,
-                "had_active_ticket": active_ticket is not None,
+                "had_active_ticket": bool(active_tickets),
                 "ip": ip,
                 "user_agent": user_agent,
             },
@@ -1479,8 +1539,7 @@ class AuthService:
                 "created_at": t.created_at.isoformat() if t.created_at else None,
                 "called_at": t.called_at.isoformat() if t.called_at else None,
                 "served_at": t.served_at.isoformat() if t.served_at else None,
-                "completed_at": t.completed_at.isoformat() if t.completed_at else None,
-                "cancelled_at": t.cancelled_at.isoformat() if t.cancelled_at else None,
+                "completed_at": t.done_at.isoformat() if t.done_at else None,
             }
             for t in ticket_res.scalars().all()
         ]

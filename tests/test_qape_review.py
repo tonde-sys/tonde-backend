@@ -57,18 +57,22 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
     other_agent_id = str(uuid.uuid4())
     ordinary_id = str(uuid.uuid4())
 
+    # `assert_org_access` lit User.org_id (et non Employee.org_id) : sans ce
+    # rattachement, un superviseur légitime reçoit 403 sur ses propres files.
+    # Le superviseur « hors organisation » garde volontairement un org_id
+    # différent pour vérifier le refus multi-tenant.
     await db.execute(text(
-        "INSERT INTO users (id, phone, role, is_active, is_verified, created_at, updated_at) "
-        "VALUES (:c_id, :c_phone, CAST(:c_role AS userrole), true, true, :now, :now), "
-        "       (:a_id, :a_phone, CAST(:a_role AS userrole), true, true, :now, :now), "
-        "       (:oa_id, :oa_phone, CAST(:oa_role AS userrole), true, true, :now, :now), "
-        "       (:ord_id, :ord_phone, CAST(:ord_role AS userrole), true, true, :now, :now)"
+        "INSERT INTO users (id, phone, org_id, role, is_active, is_verified, created_at, updated_at) "
+        "VALUES (:c_id, :c_phone, :org_id, CAST(:c_role AS userrole), true, true, :now, :now), "
+        "       (:a_id, :a_phone, :org_id, CAST(:a_role AS userrole), true, true, :now, :now), "
+        "       (:oa_id, :oa_phone, :other_id, CAST(:oa_role AS userrole), true, true, :now, :now), "
+        "       (:ord_id, :ord_phone, :org_id, CAST(:ord_role AS userrole), true, true, :now, :now)"
     ), {
         "c_id": client_id, "c_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8), "c_role": 'CLIENT',
         "a_id": agent_id, "a_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8), "a_role": 'SUPERVISOR',
         "oa_id": other_agent_id, "oa_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8), "oa_role": 'SUPERVISOR',
         "ord_id": ordinary_id, "ord_phone": '+257' + str(uuid.uuid4().int % 10**8).zfill(8), "ord_role": 'AGENT',
-        "now": now
+        "org_id": org_id, "other_id": other_id, "now": now
     })
 
     emp_id = str(uuid.uuid4())

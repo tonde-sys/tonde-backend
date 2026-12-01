@@ -12,12 +12,14 @@ Conformité avec les règles de `docs/CHARLE-TACHES.md` :
 - Portabilité des données : export complet sans aucun jeton ni donnée d'un tiers.
 """
 import hashlib
+import uuid
 from datetime import datetime, timezone
 import pytest
 from sqlalchemy import select, func
 
 from app.core.redis import save_otp
 from app.core.security import hash_password, create_access_token
+from app.services.auth_service import _deleted_email_hmac
 from app.models.audit_log import AuditLog, AuditAction
 from app.models.feedback import Feedback, FeedbackCategory, FeedbackStatus
 from app.models.notification import Notification, NotificationChannel, NotificationStatus
@@ -85,7 +87,9 @@ async def test_suppression_compte_avec_mot_de_passe(api, db_session):
     assert user.photo_url is None
     assert user.fcm_token is None
     assert user.deleted_at is not None
-    assert user.deleted_email_hash == hashlib.sha256("jean.dupont@tonde.bi".encode()).hexdigest()
+    # HMAC avec secret serveur : un SHA-256 nu serait testable par dictionnaire.
+    assert user.deleted_email_hash == _deleted_email_hmac("jean.dupont@tonde.bi")
+    assert user.deleted_email_hash != hashlib.sha256("jean.dupont@tonde.bi".encode()).hexdigest()
 
     # Table user_devices nettoyée
     devices_count = (await db_session.execute(
@@ -212,7 +216,9 @@ async def test_suppression_mot_de_passe_faux_renvoie_401(api, db_session):
 @pytest.mark.asyncio
 async def test_suppression_otp_invalide_renvoie_400(api, db_session):
     """Un compte par téléphone avec OTP manquant ou erroné est rejeté."""
-    phone = "+25779555666"
+    # Numéro unique par exécution : les compteurs OTP Redis vivent 5 minutes et
+    # une clé partagée entre tests renverrait 429 au lieu de 400 selon l'ordre.
+    phone = f"+25779{uuid.uuid4().hex[:8]}"
     user = User(
         phone=phone,
         hashed_password=None,
@@ -258,6 +264,7 @@ async def test_suppression_annule_ticket_actif_et_maintient_file(api, db_session
         service_id="service-test-1",
         user_id=user.id,
         number="A042",
+        sequence=42,
         status=TicketStatus.WAITING,
         priority=TicketPriority.STANDARD,
     )
@@ -272,6 +279,59 @@ async def test_suppression_annule_ticket_actif_et_maintient_file(api, db_session
     await db_session.refresh(ticket)
     assert ticket.user_id == user.id
     assert ticket.status == TicketStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statut", [TicketStatus.CALLED, TicketStatus.TRANSFERRED])
+async def test_suppression_annule_ticket_actif_quel_que_soit_son_statut(api, db_session, statut):
+    """
+    Tout statut de ACTIVE_STATUSES doit être ramené à CANCELLED par une
+    transition autorisée. Un ticket CALLED ou TRANSFERRED laissé actif
+    continuerait à bloquer la création d'un nouveau ticket (index partiel).
+    """
+    user = User(
+        email=f"ticket-{statut.value}@tonde.bi",
+        hashed_password=hash_password("Pass1234"),
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    ticket = Ticket(
+        org_id="org-test-1",
+        agency_id="branch-test-1",
+        service_id="service-test-1",
+        user_id=user.id,
+        number=f"{statut.value[:2].upper()}-042",
+        sequence=42,
+        status=statut,
+        priority=TicketPriority.STANDARD,
+    )
+    db_session.add(ticket)
+    await db_session.commit()
+
+    resp = await api.request(
+        "DELETE", "/api/v1/auth/me",
+        headers=auth(user),
+        json={"confirm": "SUPPRIMER", "password": "Pass1234"},
+    )
+    assert resp.status_code == 200
+
+    await db_session.refresh(ticket)
+    assert ticket.status == TicketStatus.CANCELLED
+
+
+def test_statuts_actifs_couvrent_tous_les_etats_non_terminaux():
+    """
+    La suppression ne doit oublier aucun statut actif : un ticket TRANSFERRED
+    laissé tel quel continuerait à bloquer la création d'un nouveau ticket
+    (index partiel `uq_tickets_active_per_user`).
+    """
+    from app.services.ticket_service import ACTIVE_STATUSES
+    from app.models.ticket import ALLOWED_TRANSITIONS
+
+    terminaux = {s for s, sorties in ALLOWED_TRANSITIONS.items() if not sorties}
+    assert set(ACTIVE_STATUSES) == set(ALLOWED_TRANSITIONS) - terminaux
 
 
 # ── 7. Connexion impossible après suppression ─────────────────────────────────
@@ -355,11 +415,11 @@ async def test_export_donnees_personnelles_isole_et_sans_secrets(api, db_session
     # Tickets
     t1 = Ticket(
         org_id="org-1", agency_id="b-1", service_id="s-1",
-        user_id=user1.id, number="A001", status=TicketStatus.DONE, priority=TicketPriority.STANDARD,
+        user_id=user1.id, number="A001", sequence=1, status=TicketStatus.DONE, priority=TicketPriority.STANDARD,
     )
     t2 = Ticket(
         org_id="org-1", agency_id="b-1", service_id="s-1",
-        user_id=user2.id, number="B002", status=TicketStatus.WAITING, priority=TicketPriority.VIP,
+        user_id=user2.id, number="B002", sequence=2, status=TicketStatus.WAITING, priority=TicketPriority.VIP,
     )
     db_session.add_all([t1, t2])
 
