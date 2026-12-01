@@ -262,7 +262,7 @@ async def test_liste_paginee_et_filtree(api, db_session):
     now = datetime.now(timezone.utc)
     await _seed_feedback(db_session, created_at=now - timedelta(days=10))
     resp = await api.get(base, headers=h, params={
-        "from": (now - timedelta(days=1)).isoformat(),
+        "date_from": (now - timedelta(days=1)).isoformat(),
     })
     assert resp.json()["data"]["total"] == 4
 

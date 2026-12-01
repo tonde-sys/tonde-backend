@@ -45,6 +45,10 @@ class AuditAction:
     PASSWORD_CHANGED = "password_changed"
     PASSWORD_RESET_REQUESTED = "password_reset_requested"
     PASSWORD_RESET = "password_reset"
+    # Traitement des retours utilisateurs (Lot 2). Tracé avec l'ancien et le
+    # nouveau statut : c'est la seule preuve de qui a lu/résolu un signalement,
+    # et le délai de lecture sert aux statistiques de la file de support.
+    FEEDBACK_STATUS_CHANGED = "feedback_status_changed"
 
 
 class AuditLog(Base):

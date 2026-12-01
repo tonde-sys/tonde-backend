@@ -28,18 +28,31 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.models.audit_log import AuditAction
 from app.models.feedback import Feedback, FeedbackCategory, FeedbackStatus
 from app.models.organization import Organization
 from app.models.ticket import Ticket
 from app.models.user import User
 from app.schemas.feedback import CreateFeedbackRequest
 from app.services import email_gateway
+from app.services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
 # Cinq retours par heure et par compte : voir la règle 1 du docstring.
 HOURLY_QUOTA = 5
 QUOTA_WINDOW = timedelta(hours=1)
+
+# Transitions autorisées — source unique pour la file de traitement (Lot 2).
+# Un état terminal (RESOLVED) ne peut plus bouger : rouvrir un dossier classé
+# par erreur se fait en créant un nouveau retour, pas en réécrivant l'histoire.
+ALLOWED_STATUS_TRANSITIONS: dict[FeedbackStatus, set[FeedbackStatus]] = {
+    FeedbackStatus.RECEIVED: {FeedbackStatus.READ, FeedbackStatus.RESOLVED},
+    # RECEIVED -> READ est idempotent : un second clic ne change rien et ne doit
+    # pas écraser `read_at`, déjà testé côté service.
+    FeedbackStatus.READ: {FeedbackStatus.READ, FeedbackStatus.RESOLVED},
+    FeedbackStatus.RESOLVED: set(),
+}
 
 
 def _serialize(feedback: Feedback) -> dict:
@@ -131,6 +144,169 @@ class FeedbackService:
             "page": page,
             "page_size": page_size,
             "has_next": page * page_size < total,
+        }
+
+    # ── File de traitement (SUPER_ADMIN) ─────────────────────────────────────
+
+    async def list_for_admin(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: FeedbackStatus | None = None,
+        category: FeedbackCategory | None = None,
+        org_id: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> dict:
+        """
+        Liste paginée des retours de toutes les organisations, pour le support.
+
+        Les filtres se combinent en `AND`. `org_id=None` signifie « toutes » :
+        le SUPER_ADMIN n'a pas d'organisation propre, et les retours sans
+        organisation (client OTP) doivent rester visibles — sinon ils disparaî-
+        raient de la file alors même qu'ils arrivent par l'application.
+        """
+        page_size = min(max(1, page_size), 100)
+        filters = []
+        if status is not None:
+            filters.append(Feedback.status == status)
+        if category is not None:
+            filters.append(Feedback.category == category)
+        if org_id is not None:
+            filters.append(Feedback.org_id == org_id)
+        if date_from is not None:
+            filters.append(Feedback.created_at >= date_from)
+        if date_to is not None:
+            filters.append(Feedback.created_at <= date_to)
+
+        total = (
+            await self.db.execute(
+                select(func.count(Feedback.id)).where(*filters)
+            )
+        ).scalar() or 0
+        rows = (
+            await self.db.execute(
+                select(Feedback)
+                .where(*filters)
+                .order_by(Feedback.created_at.desc())
+                .limit(page_size)
+                .offset((page - 1) * page_size)
+            )
+        ).scalars().all()
+
+        return {
+            "items": [_serialize(f) for f in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_next": page * page_size < total,
+        }
+
+    async def change_status(
+        self,
+        feedback_id: str,
+        new_status: FeedbackStatus,
+        actor: User,
+    ) -> dict:
+        """
+        Fait évoluer le statut d'un retour et trace la transition.
+
+        `read_at` est posé au premier passage en READ et n'est jamais réécrit :
+        il mesure le délai de prise en charge, pas la date du dernier clic d'un
+        agent. Une transition interdite répond 409 avec un code métier — une
+        exception SQL ou un 500 obligerait le support à deviner la règle.
+        """
+        feedback = await self.db.get(Feedback, feedback_id)
+        if feedback is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "FEEDBACK_NOT_FOUND", "message": "Retour introuvable."},
+            )
+
+        previous = feedback.status
+        if new_status not in ALLOWED_STATUS_TRANSITIONS.get(previous, set()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "FEEDBACK_INVALID_TRANSITION",
+                    "message": (
+                        f"Transition interdite : {previous.value} → {new_status.value}."
+                    ),
+                },
+            )
+
+        # Passage idempotent en READ : on ne touche pas à la date d'origine.
+        if new_status == FeedbackStatus.READ and feedback.read_at is None:
+            feedback.read_at = datetime.now(timezone.utc)
+        feedback.status = new_status
+        await self.db.flush()
+
+        # Même transaction que le statut : si l'audit échoue, la transition est
+        # annulée. On ne garde que le nécessaire — ni IP ni user-agent, qui sont
+        # des données personnelles sans valeur pour le suivi du retour.
+        await AuditService(self.db).log(
+            org_id=feedback.org_id,
+            action=AuditAction.FEEDBACK_STATUS_CHANGED,
+            actor_id=actor.id,
+            actor_role=actor.role.value,
+            target_type="feedback",
+            target_id=feedback.id,
+            extra={"from": previous.value, "to": new_status.value},
+            commit=False,
+        )
+        await self.db.commit()
+        await self.db.refresh(feedback)
+        return _serialize(feedback)
+
+    async def get_stats(
+        self,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> dict:
+        """Volume par catégorie/statut et délai médian entre création et lecture.
+
+        La médiane (plutôt que la moyenne) résiste aux retours restés des jours
+        sans réponse : un seul cas extrême ne doit pas masquer le traitement
+        quotidien de l'équipe. Les retours non lus sont exclus du délai.
+        """
+        filters = []
+        if date_from is not None:
+            filters.append(Feedback.created_at >= date_from)
+        if date_to is not None:
+            filters.append(Feedback.created_at <= date_to)
+
+        rows = (
+            await self.db.execute(select(Feedback).where(*filters))
+        ).scalars().all()
+
+        by_category = {c.value: 0 for c in FeedbackCategory}
+        by_status = {s.value: 0 for s in FeedbackStatus}
+        delays: list[float] = []
+        for feedback in rows:
+            by_category[feedback.category.value] += 1
+            by_status[feedback.status.value] += 1
+            if feedback.read_at is not None:
+                delays.append(
+                    (feedback.read_at - feedback.created_at).total_seconds() / 3600
+                )
+
+        delays.sort()
+        median = None
+        if delays:
+            mid = len(delays) // 2
+            median = (
+                delays[mid]
+                if len(delays) % 2 == 1
+                else (delays[mid - 1] + delays[mid]) / 2
+            )
+
+        return {
+            "total": len(rows),
+            "by_category": by_category,
+            "by_status": by_status,
+            "median_read_delay_hours": median,
         }
 
     # ── Règles internes ───────────────────────────────────────────────────────
