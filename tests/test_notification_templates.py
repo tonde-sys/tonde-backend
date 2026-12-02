@@ -12,6 +12,7 @@ Ce que ces tests protègent, dans l'ordre d'importance :
 4. Aucun texte de notification ne subsiste en dur dans notification_service.py :
    le catalogue est la source unique, sinon la traduction est contournée.
 """
+import ast
 from pathlib import Path
 
 import pytest
@@ -98,13 +99,48 @@ def test_evenement_inconnu_replie_sur_une_chaine_sure():
     assert template_for("inconnu", "fr") == template_for("ticket_called", "fr")
 
 
+def test_estimation_cout_segment():
+    """Le coût estimé compte les segments × destinataires et l'encodage."""
+    from app.services.notification_templates import estimate_sms_cost
+
+    court = estimate_sms_cost("A" * 100, recipients=3)
+    assert court == {
+        "segments": 1, "recipients": 3, "total_segments": 3, "encoding": "gsm7",
+    }
+    long_ucs2 = estimate_sms_cost("—" * 100, recipients=2)
+    assert long_ucs2["segments"] == 2
+    assert long_ucs2["total_segments"] == 4
+    assert long_ucs2["encoding"] == "ucs2"
+
+
 # ── 4. Source unique des textes ───────────────────────────────────────────────
 
 def test_aucun_texte_de_notification_en_dur_dans_le_service():
-    """Le service ne doit plus contenir de message destiné au client."""
+    """Aucune chaîneutable au client ne doit rester dans le service.
+
+    On inspecte l'AST plutôt que le texte brut : les docstrings (« Service
+    terminé : notification in-app… ») ne sont pas des messages envoyés et ne
+    doivent pas faire échouer le test.
+    """
     source = (ROOT / "app/services/notification_service.py").read_text(encoding="utf-8")
-    for fragment in ("Votre ticket", "Présentez-vous", "Service terminé", " attend depuis "):
-        assert fragment not in source, f"texte en dur dans notification_service.py : {fragment}"
+    tree = ast.parse(source)
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            doc = ast.get_docstring(node, clean=False)
+            if doc:
+                docstrings.add(doc)
+
+    sent = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and node.value not in docstrings
+    ]
+    for fragment in ("Votre ticket", "Présentez-vous", "Service terminé pour", " attend depuis "):
+        assert not any(fragment in text for text in sent), (
+            f"texte en dur dans notification_service.py : {fragment}"
+        )
 
 
 def test_les_huit_evenements_sont_cables_dans_le_service():

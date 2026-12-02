@@ -8,12 +8,19 @@ Responsabilités :
   - Exposer des méthodes de trigger liées aux événements tickets
   - Exposer la boîte de réception in-app (liste, non-lues, marquer comme lu)
 
-Triggers :
+Triggers (8 événements traduits via `notification_templates`) :
   - notify_ticket_called()    → SMS + FCM quand le ticket est appelé
   - notify_absent_warning()   → FCM avant le passage automatique en ABSENT
   - notify_ticket_absent()    → FCM + in-app quand le client est déclaré absent
+  - notify_ticket_expired()   → FCM + in-app quand le ticket expire
+  - notify_ticket_cancelled() → FCM + in-app quand le client annule
+  - notify_ticket_transferred() → FCM + in-app quand le ticket change de guichet
   - notify_ticket_done()      → in-app quand le service est terminé
   - notify_long_wait_alert()  → SMS si l'attente dépasse le seuil de la branch
+
+Chaque texte est choisi selon `user.language` (fr/en/rn, repli fr). Aucun message
+destiné au client n'est écrit ici : le catalogue est la source unique, ce qui
+permet de tester la complétude des traductions et le coût en segments SMS.
 
 En développement : les envois réels sont simulés (log uniquement).
 Un jeton FCM que Google déclare invalide est supprimé de l'utilisateur.
@@ -30,6 +37,11 @@ from app.models.ticket import Ticket
 from app.models.user import User
 from app.models.user_device import UserDevice
 from app.services import fcm_gateway, sms_gateway
+from app.services.notification_templates import (
+    estimate_sms_cost,
+    render,
+    title_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,131 +53,116 @@ class NotificationService:
 
     # ── Triggers métier ───────────────────────────────────────────────────────
 
-    async def notify_ticket_called(self, ticket: Ticket, counter_name: str) -> None:
-        """
-        Notifie le client que son ticket est appelé (SMS + FCM).
+    def _context(self, ticket: Ticket, **extra) -> dict:
+        """Contexte commun à tous les templates, enrichi par chaque trigger."""
+        return {
+            "ticket_number": ticket.number,
+            "counter_name": ticket.counter_name or "",
+            "seconds_left": 0,
+            "wait_minutes": 0,
+            "reason": "",
+            **extra,
+        }
 
-        Args:
-            ticket: Le ticket qui vient d'être appelé
-            counter_name: Nom du guichet affiché au client
-        """
+    async def notify_ticket_called(self, ticket: Ticket, counter_name: str) -> None:
+        """Le ticket est appelé : SMS + push, dans la langue du client."""
         user = await self._get_user(ticket.user_id)
         if not user:
             return
 
-        message = (
-            f"TONDE — Votre ticket {ticket.number} est appelé "
-            f"au guichet {counter_name}. Présentez-vous maintenant."
-        )
+        ctx = self._context(ticket, counter_name=counter_name)
+        message = render("ticket_called", user.language, **ctx)
         if user.phone:
             await self._send_sms(ticket.org_id, user.id, ticket.id, user.phone, message)
         if await self._has_push_target(user):
             await self._send_fcm(
                 ticket.org_id, user, ticket.id,
-                title=f"Ticket {ticket.number} appelé", body=message,
+                title=title_for("ticket_called", user.language, **ctx), body=message,
                 data={"type": "ticket_called", "ticket_id": ticket.id},
             )
 
     async def notify_absent_warning(self, ticket: Ticket, seconds_left: int) -> None:
-        """
-        Prévient le client appelé qu'il sera déclaré absent dans `seconds_left` secondes.
-        Push uniquement (pas de SMS : le coût n'est pas justifié, l'appel SMS a déjà eu lieu).
-        """
+        """Rappel avant absence : push seulement (le SMS d'appel a déjà été payé)."""
         user = await self._get_user(ticket.user_id)
-        if not user:
+        if not user or not await self._has_push_target(user):
             return
-        if not await self._has_push_target(user):
-            return
+        ctx = self._context(ticket, seconds_left=seconds_left)
         await self._send_fcm(
             ticket.org_id, user, ticket.id,
-            title=f"Ticket {ticket.number} — présentez-vous",
-            body=f"Rendez-vous au guichet {ticket.counter_name} dans {seconds_left} secondes, "
-                 "sinon votre ticket sera passé.",
+            title=title_for("absent_warning", user.language, **ctx),
+            body=render("absent_warning", user.language, **ctx),
             data={"type": "absent_warning", "ticket_id": ticket.id},
         )
 
-    async def notify_ticket_absent(self, ticket: Ticket) -> None:
-        """Informe le client qu'il a été déclaré absent et qu'il peut revenir en file."""
-        user = await self._get_user(ticket.user_id)
-        if not user:
-            return
-        message = (
-            f"TONDE — Vous avez été déclaré absent pour le ticket {ticket.number}. "
-            "Vous pouvez revenir en file depuis l'application."
-        )
+    async def _notify_in_app_and_push(
+        self, event: str, ticket: Ticket, user: User, **extra
+    ) -> None:
+        """Corps commun à absent / expired / cancelled / transferred."""
+        ctx = self._context(ticket, **extra)
+        message = render(event, user.language, **ctx)
+        title = title_for(event, user.language, **ctx)
         await self._save_notification(
             org_id=ticket.org_id, user_id=user.id, ticket_id=ticket.id,
             channel=NotificationChannel.IN_APP,
-            title=f"Absent — {ticket.number}", body=message,
+            title=title, body=message,
             status=NotificationStatus.SENT,
         )
         if await self._has_push_target(user):
             await self._send_fcm(
                 ticket.org_id, user, ticket.id,
-                title=f"Ticket {ticket.number} — absent", body=message,
-                data={"type": "ticket_absent", "ticket_id": ticket.id},
+                title=title, body=message,
+                data={"type": event, "ticket_id": ticket.id},
             )
+
+    async def notify_ticket_absent(self, ticket: Ticket) -> None:
+        """Le client est déclaré absent : il peut revenir en file depuis l'app."""
+        user = await self._get_user(ticket.user_id)
+        if user:
+            await self._notify_in_app_and_push("absent", ticket, user)
 
     async def notify_ticket_expired(self, ticket: Ticket, reason: str) -> None:
-        """
-        Informe le client que son ticket a été annulé, et pourquoi.
-
-        L'ancienne expiration à 12 h annulait des tickets en silence : le client
-        voyait son numéro disparaître sans explication et perdait jusqu'au droit
-        de revenir en file. Un ticket annulé doit toujours dire pourquoi.
-        """
+        """Ticket annulé par expiration : le motif est toujours affiché."""
         user = await self._get_user(ticket.user_id)
-        if not user:
-            return
-        message = (
-            f"TONDE — Votre ticket {ticket.number} a été annulé : {reason}. "
-            "Vous pouvez reprendre un numéro dès la réouverture."
-        )
-        await self._save_notification(
-            org_id=ticket.org_id, user_id=user.id, ticket_id=ticket.id,
-            channel=NotificationChannel.IN_APP,
-            title=f"Ticket annulé — {ticket.number}", body=message,
-            status=NotificationStatus.SENT,
-        )
-        if await self._has_push_target(user):
-            await self._send_fcm(
-                ticket.org_id, user, ticket.id,
-                title=f"Ticket {ticket.number} — annulé", body=message,
-                data={"type": "ticket_expired", "ticket_id": ticket.id},
-            )
+        if user:
+            await self._notify_in_app_and_push("expired", ticket, user, reason=reason)
+
+    async def notify_ticket_cancelled(self, ticket: Ticket, reason: str) -> None:
+        """Annulation à la demande du client ou de l'agence, avec le motif."""
+        user = await self._get_user(ticket.user_id)
+        if user:
+            await self._notify_in_app_and_push("cancelled", ticket, user, reason=reason)
+
+    async def notify_ticket_transferred(self, ticket: Ticket) -> None:
+        """Le ticket change de guichet : le client doit savoir où se présenter."""
+        user = await self._get_user(ticket.user_id)
+        if user:
+            await self._notify_in_app_and_push("transferred", ticket, user)
 
     async def notify_ticket_done(self, ticket: Ticket) -> None:
-        """Notifie le client que son service est terminé (in-app uniquement)."""
+        """Service terminé : notification in-app seulement."""
         user = await self._get_user(ticket.user_id)
         if not user:
             return
+        ctx = self._context(ticket)
         await self._save_notification(
             org_id=ticket.org_id, user_id=user.id, ticket_id=ticket.id,
             channel=NotificationChannel.IN_APP,
-            title=f"Service terminé — {ticket.number}",
-            body=f"TONDE — Service terminé pour votre ticket {ticket.number}. Merci de votre visite !",
+            title=title_for("done", user.language, **ctx),
+            body=render("done", user.language, **ctx),
             status=NotificationStatus.SENT,
         )
 
     async def notify_long_wait_alert(
         self, ticket: Ticket, wait_minutes: int, threshold_minutes: int
     ) -> None:
-        """
-        Alerte le client si son temps d'attente dépasse le seuil configuré.
-        Rules Engine DÉCISION 9 : si waiting_time > seuil → SMS d'alerte.
-
-        Args:
-            ticket: Le ticket en attente
-            wait_minutes: Temps d'attente actuel en minutes
-            threshold_minutes: Seuil configuré sur la branch
-        """
+        """Alerte SMS si l'attente dépasse le seuil configuré sur la branch."""
         user = await self._get_user(ticket.user_id)
         if not user or not user.phone:
             return
+        ctx = self._context(ticket, wait_minutes=wait_minutes)
         await self._send_sms(
             ticket.org_id, user.id, ticket.id, user.phone,
-            f"TONDE — Votre ticket {ticket.number} attend depuis {wait_minutes} min. "
-            "Vous serez appelé prochainement. Restez disponible.",
+            render("long_wait", user.language, **ctx),
         )
 
     # ── Boîte de réception in-app ─────────────────────────────────────────────
@@ -254,6 +251,14 @@ class NotificationService:
 
         Ne lève jamais : une panne SMS ne doit pas bloquer l'appel d'un ticket.
         """
+        # Coût estimé avant l'envoi : au-delà de 2 segments, on prévient sans
+        # bloquer — un SMS coupé reste préférable à une alerte jamais reçue.
+        cost = estimate_sms_cost(body)
+        if cost["total_segments"] > 2:
+            logger.warning(
+                f"[SMS] Coût élevé : {cost['total_segments']} segments "
+                f"({cost['encoding']}) pour user={user_id} — message raccourci à prévoir"
+            )
         try:
             await sms_gateway.send_sms(phone, body)
             await self._save_notification(

@@ -1077,6 +1077,17 @@ class TicketService:
         await self.db.commit()
         await self._leave_queue(ticket)
 
+        # Le client doit savoir pourquoi son ticket a disparu de l'application.
+        # Best-effort : une panne de notification ne doit pas défaire une
+        # annulation déjà commitée (CHARLE-TACHES.md, lot 3).
+        try:
+            from app.services.notification_service import NotificationService
+            await NotificationService(self.db).notify_ticket_cancelled(
+                ticket, "annulation par le client"
+            )
+        except Exception as e:
+            logger.error(f"Notification TICKET_CANCELLED échouée (non bloquant): {e}")
+
         logger.info(f"Ticket annulé: {ticket.number} | user={user_id}")
         return {"success": True, "message": "Ticket annulé"}
 
@@ -1893,6 +1904,14 @@ class TicketService:
         })
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, source_service_id)
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, target.id)
+
+        # Le client doit connaître son nouveau guichet, sinon il attend au
+        # mauvais endroit. Best-effort, comme pour l'appel de ticket.
+        try:
+            from app.services.notification_service import NotificationService
+            await NotificationService(self.db).notify_ticket_transferred(ticket)
+        except Exception as e:
+            logger.error(f"Notification TICKET_TRANSFERRED échouée (non bloquant): {e}")
 
         logger.info(f"Ticket transféré: {old_number} → {ticket.number} ({target.name}) par {actor.id}")
         return {
