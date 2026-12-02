@@ -20,6 +20,8 @@ import pytest
 from app.services.notification_templates import (
     EVENTS,
     LANGUAGES,
+    TEMPLATES,
+    TITLES,
     gsm7_segments,
     render,
     template_for,
@@ -137,10 +139,25 @@ def test_aucun_texte_de_notification_en_dur_dans_le_service():
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
         and node.value not in docstrings
     ]
-    for fragment in ("Votre ticket", "Présentez-vous", "Service terminé pour", " attend depuis "):
-        assert not any(fragment in text for text in sent), (
-            f"texte en dur dans notification_service.py : {fragment}"
-        )
+
+    # Toute chaîne métier assez longue et absente du catalogue est suspecte :
+    # une nouvelle formulation ('Votre numéro', 'Merci de votre visite', ...)
+    # ne doit pas échapper au test sous prétexte qu'elle n'était pas listée.
+    business_words = (
+        "ticket", "guichet", "appel", "absent", "annul", "attente", "visite",
+        "service", "numéro", "rendez-vous", "présentez",
+    )
+    catalogue = set()
+    for texts in (TEMPLATES, TITLES):
+        for lang_texts in texts.values():
+            catalogue.update(lang_texts.values())
+
+    for text in sent:
+        lowered = text.lower()
+        if len(text) > 20 and any(word in lowered for word in business_words):
+            assert text in catalogue, (
+                f"texte de client en dur hors catalogue : {text!r}"
+            )
 
 
 def test_les_huit_evenements_sont_cables_dans_le_service():

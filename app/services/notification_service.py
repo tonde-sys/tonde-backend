@@ -120,17 +120,33 @@ class NotificationService:
         if user:
             await self._notify_in_app_and_push("absent", ticket, user)
 
+    @staticmethod
+    def _clean_reason(reason: str) -> str:
+        """
+        Motif d'annulation borne et sur une seule ligne.
+
+        Le motif vient de l'agence ou du rules engine : un retour à la ligne
+        casserait la mise en page du push, et un texte très long pourrait
+        dépasser la taille d'une notification. On garde l'information utile
+        sans laisser un champ libre devenir un vecteur de bruit.
+        """
+        return " ".join(str(reason).split())[:120]
+
     async def notify_ticket_expired(self, ticket: Ticket, reason: str) -> None:
         """Ticket annulé par expiration : le motif est toujours affiché."""
         user = await self._get_user(ticket.user_id)
         if user:
-            await self._notify_in_app_and_push("expired", ticket, user, reason=reason)
+            await self._notify_in_app_and_push(
+                "expired", ticket, user, reason=self._clean_reason(reason)
+            )
 
     async def notify_ticket_cancelled(self, ticket: Ticket, reason: str) -> None:
         """Annulation à la demande du client ou de l'agence, avec le motif."""
         user = await self._get_user(ticket.user_id)
         if user:
-            await self._notify_in_app_and_push("cancelled", ticket, user, reason=reason)
+            await self._notify_in_app_and_push(
+                "cancelled", ticket, user, reason=self._clean_reason(reason)
+            )
 
     async def notify_ticket_transferred(self, ticket: Ticket) -> None:
         """Le ticket change de guichet : le client doit savoir où se présenter."""

@@ -162,6 +162,12 @@ def gsm7_segments(text: str) -> int:
     return max(1, (len(text) + 69) // 70)
 
 
+def _resolve_language(language: str | None) -> str:
+    """Langue normalisée, avec repli français (source unique du repli)."""
+    lang = (language or DEFAULT_LANGUAGE).lower()
+    return lang if lang in LANGUAGES else DEFAULT_LANGUAGE
+
+
 def template_for(event: str, language: str | None) -> str:
     """
     Retourne le template d'un événement dans une langue, avec repli français.
@@ -169,9 +175,7 @@ def template_for(event: str, language: str | None) -> str:
     Une langue absente, vide, inconnue (`sw`) ou mal casing (`FR`) replie sur
     le français plutôt que de lever KeyError : le SMS doit toujours partir.
     """
-    lang = (language or DEFAULT_LANGUAGE).lower()
-    if lang not in LANGUAGES:
-        lang = DEFAULT_LANGUAGE
+    lang = _resolve_language(language)
     if event not in TEMPLATES:
         # Événement inconnu : on ne laisse pas une clé Python fuir au client.
         event = "ticket_called"
@@ -180,9 +184,7 @@ def template_for(event: str, language: str | None) -> str:
 
 def title_for(event: str, language: str | None, **context) -> str:
     """Titre du push / in-app dans la langue du client, avec le même repli."""
-    lang = (language or DEFAULT_LANGUAGE).lower()
-    if lang not in LANGUAGES:
-        lang = DEFAULT_LANGUAGE
+    lang = _resolve_language(language)
     if event not in TITLES:
         event = "ticket_called"
     return TITLES[event][lang].format(**context)
