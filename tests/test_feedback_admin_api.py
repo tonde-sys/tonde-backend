@@ -18,8 +18,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from app.models.audit_log import AuditLog
 from app.models.feedback import Feedback, FeedbackCategory, FeedbackStatus
 from app.models.user import User, UserRole
 from tests.http_helpers import api, auth, make_org, make_user  # noqa: F401
@@ -67,11 +68,14 @@ async def test_les_roles_non_super_admin_sont_refuses(api, db_session, role):
     org = await make_org(db_session)
     intrus = await make_user(db_session, role=role, org_id=org.id)
 
-    for path in ("/api/v1/feedback", "/api/v1/feedback/stats"):
+    for path in (
+        "/api/v1/feedback",
+        f"/api/v1/feedback?org_id={org.id}",
+        "/api/v1/feedback/stats",
+    ):
         resp = await api.get(path, headers=auth(intrus))
         assert resp.status_code == 403
 
-    rows = (await db_session.execute(select(Feedback))).scalars().all()
     uid = str(uuid.uuid4())
     resp = await api.patch(
         f"/api/v1/feedback/{uid}",
@@ -79,6 +83,9 @@ async def test_les_roles_non_super_admin_sont_refuses(api, db_session, role):
         json={"status": "read"},
     )
     assert resp.status_code == 403
+
+    # La tentative refusée n'a rien créé ni modifié en base.
+    assert (await db_session.execute(select(func.count(Feedback.id)))).scalar() == 0
 
 
 @pytest.mark.asyncio
@@ -122,6 +129,7 @@ async def test_transitions_autorisees(api, db_session, avant, apres):
     (FeedbackStatus.RESOLVED, FeedbackStatus.READ),
     (FeedbackStatus.RESOLVED, FeedbackStatus.RECEIVED),
     (FeedbackStatus.READ, FeedbackStatus.RECEIVED),
+    (FeedbackStatus.RECEIVED, FeedbackStatus.RECEIVED),
 ])
 async def test_transitions_interdites_renvoient_409(api, db_session, avant, apres):
     """Une transition inverse ou depuis un état terminal est refusée proprement."""
@@ -194,12 +202,21 @@ async def test_read_at_renseigne_une_seule_fois(api, db_session):
     await db_session.refresh(feedback)
     assert feedback.read_at is not None
 
+    # Un second clic n'est pas une transition : aucune ligne d'audit en plus,
+    # sinon un acteur pourrait saturer le journal en bouclant sur la route.
+    audits = (await db_session.execute(
+        select(func.count(AuditLog.id)).where(AuditLog.target_id == feedback.id)
+    )).scalar()
+    assert audits == 1
+
+    await db_session.refresh(feedback)
+    after_second = feedback.read_at
+    assert after_second is not None
+
 
 @pytest.mark.asyncio
 async def test_transition_tracee_dans_audit_sans_secret(api, db_session):
-    """Toute transition est tracée : qui, quand, avant/après — sans mot de passe."""
-    from app.models.audit_log import AuditLog
-
+    """Toute transition est tracée : qui, quand, avant/après — sans secret."""
     admin = await make_user(db_session, role=UserRole.SUPER_ADMIN, org_id=None)
     feedback = await _seed_feedback(db_session)
 
@@ -211,13 +228,16 @@ async def test_transition_tracee_dans_audit_sans_secret(api, db_session):
     assert resp.status_code == 200
 
     entry = (await db_session.execute(
-        select(AuditLog).where(AuditLog.target_id == feedback.id)
+        select(AuditLog).where(
+            AuditLog.target_id == feedback.id,
+            AuditLog.action == "feedback_status_changed",
+        )
     )).scalar_one()
     assert entry.actor_id == admin.id
-    assert entry.action == "feedback_status_changed"
     assert entry.extra_data["from"] == "received"
     assert entry.extra_data["to"] == "resolved"
-    assert "password" not in str(entry.extra_data).lower()
+    # Les seules clés autorisées : aucune donnée personnelle ne doit fuir.
+    assert set(entry.extra_data) == {"from", "to"}
 
 
 # ── 3. Liste, pagination et filtres ───────────────────────────────────────────
@@ -322,7 +342,12 @@ async def test_mine_reflete_le_changement_de_statut(api, db_session):
 
     avant = await api.get("/api/v1/feedback/mine", headers=auth(client))
     assert avant.status_code == 200
-    assert avant.json()["data"]["items"][0]["status"] == "received"
+    item_avant = avant.json()["data"]["items"][0]
+    assert item_avant["status"] == "received"
+    assert set(item_avant) == {
+        "id", "category", "rating", "message", "status", "org_id",
+        "ticket_id", "app_version", "created_at", "read_at",
+    }
 
     resp = await api.patch(
         f"/api/v1/feedback/{feedback.id}",
@@ -340,3 +365,83 @@ async def test_mine_reflete_le_changement_de_statut(api, db_session):
         "id", "category", "rating", "message", "status", "org_id",
         "ticket_id", "app_version", "created_at", "read_at",
     }
+    assert set(item_avant) == set(item)
+
+
+# ── 6. Cas limites identifiés en revue ────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_date_sans_offset_est_acceptee(api, db_session):
+    """Une date saisie sans `Z` ne doit pas produire 500 (naive vs aware)."""
+    admin = await make_user(db_session, role=UserRole.SUPER_ADMIN, org_id=None)
+    await _seed_feedback(db_session)
+
+    resp = await api.get(
+        "/api/v1/feedback",
+        headers=auth(admin),
+        params={"date_from": "2020-01-01T00:00:00"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"]["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_echec_audit_annule_la_transition(api, db_session, monkeypatch):
+    """Si l'écriture de l'audit échoue, le statut et read_at sont rollbackés."""
+    from app.services import feedback_service as module
+
+    admin = await make_user(db_session, role=UserRole.SUPER_ADMIN, org_id=None)
+    feedback = await _seed_feedback(db_session)
+
+    async def _audit_qui_echoue(*args, **kwargs):
+        raise RuntimeError("audit indisponible")
+
+    monkeypatch.setattr(module.AuditService, "log", _audit_qui_echoue)
+
+    # Le service laisse remonter l'erreur : c'est get_db (ou FastAPI) qui la
+    # transforme en 500. Ce qui compte ici, c'est le rollback des données.
+    with pytest.raises(RuntimeError, match="audit indisponible"):
+        await module.FeedbackService(db_session).change_status(
+            feedback.id, FeedbackStatus.READ, admin
+        )
+
+    await db_session.refresh(feedback)
+    assert feedback.status == FeedbackStatus.RECEIVED
+    assert feedback.read_at is None
+    assert (await db_session.execute(
+        select(func.count(AuditLog.id)).where(AuditLog.target_id == feedback.id)
+    )).scalar() == 0
+
+
+@pytest.mark.asyncio
+async def test_mediane_impaire_et_aucun_retour_lu(api, db_session):
+    """La médiane gère les effectifs impairs et renvoie None si rien n'est lu."""
+    admin = await make_user(db_session, role=UserRole.SUPER_ADMIN, org_id=None)
+    now = datetime.now(timezone.utc)
+
+    stats = await api.get("/api/v1/feedback/stats", headers=auth(admin))
+    assert stats.json()["data"]["median_read_delay_hours"] is None
+
+    for hours in (1, 2, 3):
+        await _seed_feedback(
+            db_session,
+            created_at=now - timedelta(hours=hours + 1),
+            read_at=now - timedelta(hours=1),
+        )
+    stats = await api.get("/api/v1/feedback/stats", headers=auth(admin))
+    assert stats.json()["data"]["median_read_delay_hours"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_statistiques_pour_une_organisation(api, db_session):
+    """Les stats acceptent le même filtre org_id que la liste."""
+    admin = await make_user(db_session, role=UserRole.SUPER_ADMIN, org_id=None)
+    org = await make_org(db_session)
+    await _seed_feedback(db_session, org_id=org.id)
+    await _seed_feedback(db_session)
+
+    stats = await api.get(
+        "/api/v1/feedback/stats", headers=auth(admin), params={"org_id": org.id}
+    )
+    assert stats.status_code == 200
+    assert stats.json()["data"]["total"] == 1

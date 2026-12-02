@@ -96,11 +96,19 @@ async def list_feedback_for_admin(
 async def feedback_stats(
     date_from: datetime | None = Query(None),
     date_to: datetime | None = Query(None),
+    org_id: str | None = Query(None),
     admin: User = Depends(get_current_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Volume par catégorie et par statut, et délai médian de lecture."""
-    data = await FeedbackService(db).get_stats(date_from=date_from, date_to=date_to)
+    """Volume par catégorie et par statut, et délai médian de lecture.
+
+    `org_id` absent agrège toutes les organisations, comme la liste : le
+    SUPER_ADMIN n'a pas d'organisation propre et les retours sans organisation
+    doivent rester visibles.
+    """
+    data = await FeedbackService(db).get_stats(
+        date_from=date_from, date_to=date_to, org_id=org_id
+    )
     return {"success": True, "data": data}
 
 

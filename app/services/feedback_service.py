@@ -48,11 +48,23 @@ QUOTA_WINDOW = timedelta(hours=1)
 # par erreur se fait en créant un nouveau retour, pas en réécrivant l'histoire.
 ALLOWED_STATUS_TRANSITIONS: dict[FeedbackStatus, set[FeedbackStatus]] = {
     FeedbackStatus.RECEIVED: {FeedbackStatus.READ, FeedbackStatus.RESOLVED},
-    # RECEIVED -> READ est idempotent : un second clic ne change rien et ne doit
-    # pas écraser `read_at`, déjà testé côté service.
-    FeedbackStatus.READ: {FeedbackStatus.READ, FeedbackStatus.RESOLVED},
+    FeedbackStatus.READ: {FeedbackStatus.RESOLVED},
     FeedbackStatus.RESOLVED: set(),
 }
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """
+    Normalise un datetime reçu en query string.
+
+    Pydantic accepte `?date_from=2026-12-01T00:00:00` sans offset et produit un
+    datetime naïf. Comparer cela à `created_at` (timezone-aware) lève un
+    TypeError sous asyncpg — un 500 pour une saisie pourtant raisonnable. On
+    interprète l'absence d'offset comme UTC, comme le reste de l'application.
+    """
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def _serialize(feedback: Feedback) -> dict:
@@ -176,9 +188,9 @@ class FeedbackService:
         if org_id is not None:
             filters.append(Feedback.org_id == org_id)
         if date_from is not None:
-            filters.append(Feedback.created_at >= date_from)
+            filters.append(Feedback.created_at >= _as_utc(date_from))
         if date_to is not None:
-            filters.append(Feedback.created_at <= date_to)
+            filters.append(Feedback.created_at <= _as_utc(date_to))
 
         total = (
             await self.db.execute(
@@ -217,7 +229,17 @@ class FeedbackService:
         agent. Une transition interdite répond 409 avec un code métier — une
         exception SQL ou un 500 obligerait le support à deviner la règle.
         """
-        feedback = await self.db.get(Feedback, feedback_id)
+        # Verrou de ligne : sans lui, deux agents cliquant simultanément sur
+        # « lu » liraient read_at=None et écriraient chacun leur date. La
+        # deuxième écraserait la première, faussant le délai médian des stats.
+        feedback = (
+            await self.db.scalars(
+                select(Feedback)
+                .where(Feedback.id == feedback_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
         if feedback is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -225,6 +247,13 @@ class FeedbackService:
             )
 
         previous = feedback.status
+
+        # Un second clic sur « lu » n'est pas une transition : ni read_at ni
+        # journal d'audit ne doivent être réécrits, sinon un acteur pourrait
+        # saturer le journal et l'action FEEDBACK_STATUS_CHANGED perdrait son sens.
+        if previous == new_status == FeedbackStatus.READ:
+            return _serialize(feedback)
+
         if new_status not in ALLOWED_STATUS_TRANSITIONS.get(previous, set()):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -236,26 +265,31 @@ class FeedbackService:
                 },
             )
 
-        # Passage idempotent en READ : on ne touche pas à la date d'origine.
         if new_status == FeedbackStatus.READ and feedback.read_at is None:
             feedback.read_at = datetime.now(timezone.utc)
         feedback.status = new_status
-        await self.db.flush()
 
-        # Même transaction que le statut : si l'audit échoue, la transition est
-        # annulée. On ne garde que le nécessaire — ni IP ni user-agent, qui sont
-        # des données personnelles sans valeur pour le suivi du retour.
-        await AuditService(self.db).log(
-            org_id=feedback.org_id,
-            action=AuditAction.FEEDBACK_STATUS_CHANGED,
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            target_type="feedback",
-            target_id=feedback.id,
-            extra={"from": previous.value, "to": new_status.value},
-            commit=False,
-        )
-        await self.db.commit()
+        try:
+            await self.db.flush()
+            # Même transaction que le statut : si l'audit échoue, on annule
+            # tout. On ne garde que le nécessaire — ni IP ni user-agent, qui
+            # sont des données personnelles sans valeur pour le suivi du retour.
+            await AuditService(self.db).log(
+                org_id=feedback.org_id,
+                action=AuditAction.FEEDBACK_STATUS_CHANGED,
+                actor_id=actor.id,
+                actor_role=actor.role.value,
+                target_type="feedback",
+                target_id=feedback.id,
+                extra={"from": previous.value, "to": new_status.value},
+                commit=False,
+            )
+            await self.db.commit()
+        except Exception:
+            # `get_db` rollback aussi, mais le service est appelé directement
+            # par des tests et des tâches : ne pas dépendre de l'appelant.
+            await self.db.rollback()
+            raise
         await self.db.refresh(feedback)
         return _serialize(feedback)
 
@@ -264,35 +298,69 @@ class FeedbackService:
         *,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
+        org_id: str | None = None,
     ) -> dict:
         """Volume par catégorie/statut et délai médian entre création et lecture.
 
         La médiane (plutôt que la moyenne) résiste aux retours restés des jours
         sans réponse : un seul cas extrême ne doit pas masquer le traitement
         quotidien de l'équipe. Les retours non lus sont exclus du délai.
+
+        Les volumes sont calculés par `GROUP BY` SQL : charger 100 000 objets
+        ORM pour compter trois catégories consommerait plus de 100 Mo et
+        ralentirait l'écran de support à chaque rafraîchissement.
         """
         filters = []
         if date_from is not None:
-            filters.append(Feedback.created_at >= date_from)
+            filters.append(Feedback.created_at >= _as_utc(date_from))
         if date_to is not None:
-            filters.append(Feedback.created_at <= date_to)
+            filters.append(Feedback.created_at <= _as_utc(date_to))
+        if org_id is not None:
+            filters.append(Feedback.org_id == org_id)
 
-        rows = (
-            await self.db.execute(select(Feedback).where(*filters))
-        ).scalars().all()
+        total = (
+            await self.db.execute(select(func.count(Feedback.id)).where(*filters))
+        ).scalar() or 0
 
         by_category = {c.value: 0 for c in FeedbackCategory}
-        by_status = {s.value: 0 for s in FeedbackStatus}
-        delays: list[float] = []
-        for feedback in rows:
-            by_category[feedback.category.value] += 1
-            by_status[feedback.status.value] += 1
-            if feedback.read_at is not None:
-                delays.append(
-                    (feedback.read_at - feedback.created_at).total_seconds() / 3600
-                )
+        for category, count in (
+            await self.db.execute(
+                select(Feedback.category, func.count(Feedback.id))
+                .where(*filters)
+                .group_by(Feedback.category)
+            )
+        ).all():
+            by_category[category.value] = count
 
-        delays.sort()
+        by_status = {s.value: 0 for s in FeedbackStatus}
+        for status, count in (
+            await self.db.execute(
+                select(Feedback.status, func.count(Feedback.id))
+                .where(*filters)
+                .group_by(Feedback.status)
+            )
+        ).all():
+            by_status[status.value] = count
+
+        # Seuls les délais sont chargés, jamais les messages (données sensibles).
+        delay_rows = (
+            await self.db.execute(
+                select(Feedback.read_at, Feedback.created_at)
+                .where(*filters, Feedback.read_at.is_not(None))
+            )
+        ).all()
+        delays = sorted(
+            (read_at - created_at).total_seconds() / 3600
+            for read_at, created_at in delay_rows
+            if read_at >= created_at
+        )
+        if len(delays) != len(delay_rows):
+            # Données héritées incohérentes : on les exclut du délai plutôt que
+            # de produire une médiane négative, mais on le signale.
+            logger.warning(
+                "Retours avec read_at antérieur à created_at exclus des statistiques"
+            )
+
         median = None
         if delays:
             mid = len(delays) // 2
@@ -303,7 +371,7 @@ class FeedbackService:
             )
 
         return {
-            "total": len(rows),
+            "total": total,
             "by_category": by_category,
             "by_status": by_status,
             "median_read_delay_hours": median,
