@@ -116,8 +116,22 @@ _URGENT_TYPES = frozenset({"ticket_called", "absent_warning"})
 # (`LocalNotificationService`). Ils doivent correspondre au caractère près : un
 # identifiant inconnu fait créer par Android un canal de repli, et l'appel au
 # guichet perd son importance maximale.
-CHANNEL_URGENT = "tonde_queue_urgent"
-CHANNEL_PROGRESS = "tonde_queue_progress"
+#
+# Suffixe `_v2` : Android fige les réglages d'un canal à sa création. Les canaux
+# d'origine avaient été créés sans sonnerie dédiée ni motif de vibration, et
+# aucun appareil déjà installé ne pouvait en hériter. Un nouvel identifiant est
+# le seul moyen de livrer les nouveaux réglages sans désinstaller l'application.
+CHANNEL_URGENT = "tonde_queue_urgent_v2"
+CHANNEL_PROGRESS = "tonde_queue_progress_v2"
+
+# Sonnerie d'appel, livrée dans `android/app/src/main/res/raw/ticket_called.mp3`.
+# Le nom est celui de la ressource, sans extension : c'est ce qu'attend FCM.
+URGENT_SOUND = "ticket_called"
+
+# Motif de vibration de l'appel, en secondes (format Duration de l'API v1).
+# Il reproduit exactement `LocalNotificationService.urgentVibrationPattern` :
+# trois impulsions longues, reconnaissables en poche.
+URGENT_VIBRATION = ["0s", "0.4s", "0.22s", "0.4s", "0.22s", "0.4s"]
 
 # Petite icône de la barre d'état. Monochrome et dédiée : l'icône de lancement,
 # rendue en aplat blanc, apparaîtrait comme un carré.
@@ -149,6 +163,40 @@ def build_message(
     # lieu de s'empiler (« encore 5 personnes », puis « 4 », puis « 3 »…).
     thread = f"ticket-{ticket_id}" if ticket_id else "tonde"
 
+    android_notification: dict = {
+        "channel_id": CHANNEL_URGENT if urgent else CHANNEL_PROGRESS,
+        "icon": SMALL_ICON,
+        "color": BRAND_COLOR,
+        # Lisible sans déverrouiller : le numéro et le guichet ne sont pas
+        # sensibles, et devoir déverrouiller fait rater son tour.
+        "visibility": "PUBLIC",
+        # Nécessaire pour que le clic soit remonté à l'application lorsqu'elle
+        # est en arrière-plan.
+        "click_action": "FLUTTER_NOTIFICATION_CLICK",
+        "tag": thread,
+        "notification_priority": "PRIORITY_MAX" if urgent else "PRIORITY_DEFAULT",
+    }
+
+    # Sonnerie et vibration ne concernent que l'appel : une mise à jour de
+    # position qui sonne est une gêne. Les champs sont OMIS plutôt que mis à
+    # `None` — l'API v1 refuse une valeur nulle là où elle attend une chaîne.
+    if urgent:
+        # Portées par le message, pas par l'application : téléphone verrouillé
+        # ou application fermée, aucun code Dart ne tourne — seul le système
+        # affiche la notification, avec ce que ce bloc lui dit.
+        android_notification["sound"] = URGENT_SOUND
+        android_notification["default_sound"] = False
+        # `vibrate_timings` n'est honoré que si les valeurs par défaut sont
+        # désactivées : sinon Android substitue son propre motif.
+        android_notification["default_vibrate_timings"] = False
+        android_notification["vibrate_timings"] = URGENT_VIBRATION
+    else:
+        # Le canal de progression est muet et immobile (voir
+        # `LocalNotificationService`) : on le dit aussi ici pour le cas où
+        # Android devrait créer le canal lui-même.
+        android_notification["default_sound"] = False
+        android_notification["default_vibrate_timings"] = False
+
     return {
         "token": token,
         "notification": {"title": title, "body": body},
@@ -158,20 +206,7 @@ def build_message(
             # en Doze reçoit l'appel plusieurs minutes après le guichet.
             "priority": "HIGH",
             "ttl": f"{URGENT_TTL_SECONDS if urgent else DEFAULT_TTL_SECONDS}s",
-            "notification": {
-                "channel_id": CHANNEL_URGENT if urgent else CHANNEL_PROGRESS,
-                "icon": SMALL_ICON,
-                "color": BRAND_COLOR,
-                "sound": "default",
-                # Nécessaire pour que le clic soit remonté à l'application
-                # lorsqu'elle est en arrière-plan.
-                "click_action": "FLUTTER_NOTIFICATION_CLICK",
-                "tag": thread,
-                "notification_priority": (
-                    "PRIORITY_MAX" if urgent else "PRIORITY_DEFAULT"
-                ),
-                "default_vibrate_timings": True,
-            },
+            "notification": android_notification,
         },
         # iOS : même intention, autre vocabulaire. `time-sensitive` traverse le
         # mode Concentration, ce qui est exactement le besoin d'un appel.

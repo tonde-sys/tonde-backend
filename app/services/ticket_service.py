@@ -1225,6 +1225,12 @@ class TicketService:
             )
 
         if not queue_degraded:
+            # Le guichet doit apprendre la reprise APRÈS l'insertion en file :
+            # annoncé plus tôt (ce que fait `_transition`), il relisait une file
+            # qui ne contenait pas encore ce ticket et ne le voyait jamais
+            # revenir. C'est exactement le symptôme « je reprends sur le mobile,
+            # le desktop ne bouge pas ».
+            await self._announce_queue_change(ticket, "ticket_returned")
             await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, ticket.service_id)
         return {
             "success": True,
@@ -2040,6 +2046,9 @@ class TicketService:
             PRIORITY_SCORES[ticket.priority],
             sequence=ticket.queue_sequence,
         )
+        # Même raison que dans `return_to_queue` : l'annonce doit décrire la
+        # file telle qu'elle est, donc après l'insertion.
+        await self._announce_queue_change(ticket, "ticket_requeued")
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, ticket.service_id)
         return {"success": True, "ticket_id": ticket.id, "position": position}
 
@@ -2924,6 +2933,36 @@ class TicketService:
         except Exception as exc:  # noqa: BLE001 — l'entrée périmée sera sautée par call_next
             logger.error(f"Retrait de la file échoué pour {ticket.number}: {exc}")
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, ticket.service_id)
+        # Deuxième annonce, APRÈS le retrait de Redis. `_transition` a déjà
+        # prévenu les guichets, mais à cet instant le ticket était encore dans
+        # la file : le poste relisait donc une file qui le contenait toujours et
+        # affichait comme « en attente » un ticket que le client venait
+        # d'annuler. L'agent l'appelait, recevait un refus, et croyait à un
+        # doublon. Cette annonce-ci décrit l'état réellement observable.
+        await self._announce_queue_change(ticket, "ticket_left_queue")
+
+    async def _announce_queue_change(self, ticket: Ticket, reason: str) -> None:
+        """
+        Prévient les écrans de guichet APRÈS une mutation de la file Redis.
+
+        Les transitions d'état annoncent déjà le changement (voir `_log_action`),
+        mais elles le font dans la transaction SQL, c'est-à-dire AVANT que la
+        file Redis ne soit mise à jour. Un écran qui relit la file à ce
+        moment-là obtient l'ancien état, et comme aucun autre événement ne
+        suivra, il reste figé : c'est la cause des tickets « fantômes » qui
+        restent affichés au guichet et des doublons que l'agent ne comprend pas.
+
+        Ne lève jamais : la file est déjà à jour, un échec de diffusion ne doit
+        pas transformer une opération réussie en erreur.
+        """
+        try:
+            await self._publish_counter_activity(ticket, reason)
+            await self.db.commit()
+        except Exception as exc:  # noqa: BLE001 — le temps réel n'est pas le métier
+            logger.error(
+                f"Annonce guichet impossible après mutation de file ({ticket.number}): {exc}"
+            )
+            await self.db.rollback()
 
     async def _build_response(self, ticket: Ticket) -> TicketResponse:
         """

@@ -31,13 +31,26 @@ redis_client: Optional[aioredis.Redis] = None
 
 
 async def get_redis() -> aioredis.Redis:
-    """Retourne le client Redis. Crée la connexion si elle n'existe pas."""
+    """
+    Retourne le client Redis. Crée la connexion si elle n'existe pas.
+
+    `from_url` accepte `redis://` comme `rediss://` (TLS), ce qui permet de
+    basculer vers un hébergeur managé — Upstash, par exemple — en changeant
+    seulement `REDIS_URL`, sans toucher au code.
+
+    `socket_connect_timeout` borne l'attente à la CONNEXION, pas aux lectures
+    bloquantes : un Redis injoignable fait échouer l'appel en 5 s au lieu de
+    retenir la requête HTTP jusqu'au timeout du proxy. Les lectures du
+    Pub/Sub, elles, restent bloquantes — c'est leur fonctionnement normal.
+    """
     global redis_client
     if redis_client is None:
         redis_client = aioredis.from_url(
             settings.REDIS_URL,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=5,
+            health_check_interval=30,
         )
     return redis_client
 

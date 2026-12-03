@@ -381,6 +381,48 @@ def test_fcm_payload_uses_the_channels_created_by_the_app():
     assert progress["android"]["ttl"] == "3600s"
 
 
+def test_fcm_call_carries_its_own_ringtone_and_vibration():
+    """
+    L'appel doit sonner et vibrer même application fermée.
+
+    Écran verrouillé, application tuée : aucun code Dart ne tourne. Seul le
+    système affiche la notification, et il ne connaît que les champs du message
+    FCM. Sans `sound`, l'appel arrive muet ; sans `vibrate_timings`, il ne
+    vibre pas en mode vibreur — deux pannes invisibles depuis le serveur.
+    """
+    urgent = fcm_gateway.build_message(
+        "jeton", "C-004", "Présentez-vous au guichet 2", {"type": "ticket_called"}
+    )
+    android = urgent["android"]["notification"]
+    assert android["sound"] == "ticket_called"
+    assert android["default_sound"] is False
+    assert android["default_vibrate_timings"] is False
+    # Le motif alterne silences et impulsions, en commençant par un silence nul.
+    assert android["vibrate_timings"][0] == "0s"
+    assert len(android["vibrate_timings"]) == 6
+    # Lisible sur l'écran de verrouillage : sans cela, il faut déverrouiller
+    # pour lire son numéro, et le tour est déjà passé.
+    assert android["visibility"] == "PUBLIC"
+
+
+def test_fcm_progress_stays_silent_and_still():
+    """
+    Une mise à jour de position ne doit ni sonner ni vibrer.
+
+    Les champs sont OMIS et non mis à `None` : l'API v1 refuse une valeur nulle
+    là où elle attend une chaîne, et le message entier serait rejeté — donc
+    l'usager ne recevrait plus aucune progression.
+    """
+    progress = fcm_gateway.build_message(
+        "jeton", "Encore 3 personnes", "…", {"type": "queue_progress"}
+    )
+    android = progress["android"]["notification"]
+    assert "sound" not in android
+    assert "vibrate_timings" not in android
+    assert android["default_sound"] is False
+    assert android["default_vibrate_timings"] is False
+
+
 def test_fcm_payload_carries_the_brand_icon_and_groups_per_ticket():
     message = fcm_gateway.build_message(
         "jeton", "t", "b", {"type": "ticket_called", "ticket_id": "t-42"}

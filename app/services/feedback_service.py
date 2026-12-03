@@ -24,14 +24,14 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.feedback import Feedback, FeedbackCategory, FeedbackStatus
 from app.models.organization import Organization
 from app.models.ticket import Ticket
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.feedback import CreateFeedbackRequest
 from app.services import email_gateway
 
@@ -132,6 +132,137 @@ class FeedbackService:
             "page_size": page_size,
             "has_next": page * page_size < total,
         }
+
+    async def list_for_staff(
+        self,
+        viewer: User,
+        page: int = 1,
+        page_size: int = 20,
+        status_filter: str | None = None,
+    ) -> dict:
+        """
+        File de traitement du support : les retours de l'organisation du lecteur.
+
+        Les retours sans organisation (« le bouton plante ») concernent
+        l'application elle-même, pas une agence : ils ne sont donc visibles que
+        par un administrateur d'organisation ou l'équipe TONDE. Un agent de
+        guichet n'a rien à faire des signalements produits par les clients
+        d'une autre institution.
+
+        `viewer` est passé plutôt qu'un `org_id` : la règle de visibilité
+        dépend du rôle, et la laisser à l'appelant revenait à la dupliquer dans
+        chaque route — donc à l'oublier dans une.
+        """
+        page_size = min(max(1, page_size), 100)
+        is_admin = viewer.role in (UserRole.ADMIN_ORG, UserRole.SUPER_ADMIN)
+
+        conditions = []
+        if viewer.org_id:
+            conditions.append(Feedback.org_id == viewer.org_id)
+        if is_admin:
+            # Les retours « application » n'ont pas d'organisation.
+            conditions.append(Feedback.org_id.is_(None))
+        if not conditions:
+            return {"items": [], "total": 0, "page": page, "page_size": page_size,
+                    "has_next": False, "counts": {}}
+
+        scope = or_(*conditions)
+        if status_filter:
+            try:
+                wanted = FeedbackStatus(status_filter)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "INVALID_STATUS",
+                        "message": "Statut inconnu (received, read, resolved).",
+                    },
+                )
+        else:
+            wanted = None
+
+        where = [scope] if wanted is None else [scope, Feedback.status == wanted]
+
+        total = (
+            await self.db.execute(select(func.count(Feedback.id)).where(*where))
+        ).scalar() or 0
+
+        rows = (
+            await self.db.execute(
+                select(Feedback, User.name, User.phone)
+                .join(User, User.id == Feedback.user_id, isouter=True)
+                .where(*where)
+                .order_by(Feedback.created_at.desc())
+                .limit(page_size)
+                .offset((page - 1) * page_size)
+            )
+        ).all()
+
+        # Compteurs par statut : le support doit voir d'un coup d'œil s'il reste
+        # des retours non ouverts, sans faire trois requêtes depuis l'interface.
+        counts_rows = (
+            await self.db.execute(
+                select(Feedback.status, func.count(Feedback.id))
+                .where(scope)
+                .group_by(Feedback.status)
+            )
+        ).all()
+        counts = {status.value: 0 for status in FeedbackStatus}
+        for status_value, count in counts_rows:
+            counts[status_value.value] = count
+
+        return {
+            "items": [
+                {
+                    **_serialize(feedback),
+                    "client_name": name,
+                    "client_phone": phone,
+                }
+                for feedback, name, phone in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_next": page * page_size < total,
+            "counts": counts,
+        }
+
+    async def set_status(
+        self, viewer: User, feedback_id: str, new_status: str
+    ) -> dict:
+        """
+        Déplace un retour dans la file de traitement (lu, traité).
+
+        Sans cela, le statut restait `received` à vie : impossible de savoir ce
+        qui avait déjà été regardé, et le support relisait les mêmes messages.
+        """
+        try:
+            target = FeedbackStatus(new_status)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "INVALID_STATUS",
+                    "message": "Statut inconnu (received, read, resolved).",
+                },
+            )
+
+        feedback = await self.db.get(Feedback, feedback_id)
+        # Même réponse que l'inexistence : un retour d'une autre organisation ne
+        # doit pas être distinguable d'un identifiant inventé.
+        if feedback is None or (
+            feedback.org_id is not None and feedback.org_id != viewer.org_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "FEEDBACK_NOT_FOUND", "message": "Retour introuvable"},
+            )
+
+        feedback.status = target
+        if target is not FeedbackStatus.RECEIVED and feedback.read_at is None:
+            feedback.read_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        return _serialize(feedback)
 
     # ── Règles internes ───────────────────────────────────────────────────────
 
