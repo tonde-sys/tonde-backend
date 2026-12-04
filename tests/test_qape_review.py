@@ -28,18 +28,27 @@ async def redis_lifecycle():
     await close_redis()
 
 
-async def _insert_legacy(db, table: str, **values) -> None:
+async def _insert_legacy(db, table: str, *, casts: dict[str, str] | None = None,
+                         **values) -> None:
     """
     Insère une ligne en SQL brut, sans nommer les colonnes ajoutées après la 017.
 
     `test_qape_review_migration` amorce une base figée à la révision 017, donc
-    antérieure à `services.eta_*` (019) et `organizations.support_*` (022). Un
-    INSERT construit depuis l'ORM enverrait ces colonnes — y compris via leurs
-    valeurs par défaut Python — et Postgres répondrait `UndefinedColumnError`.
-    Le SQL brut ne nomme que le minimum ; la base applique ses propres défauts.
+    antérieure à `services.eta_*` (019), `organizations.support_*` (022) et
+    `users.deleted_*` (024). Un INSERT construit depuis l'ORM enverrait ces
+    colonnes — y compris via leurs valeurs par défaut Python — et Postgres
+    répondrait `UndefinedColumnError`. Le SQL brut ne nomme que le minimum ;
+    la base applique ses propres défauts.
+
+    `casts` permet de nommer explicitement un type PostgreSQL pour les valeurs
+    enum (asyncpg n'infère pas `userrole` depuis une chaîne Python).
     """
+    casts = casts or {}
     columns = ", ".join(values)
-    placeholders = ", ".join(f":{name}" for name in values)
+    placeholders = ", ".join(
+        f"CAST(:{name} AS {casts[name]})" if name in casts else f":{name}"
+        for name in values
+    )
     await db.execute(
         text(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})"), values)
 
@@ -57,14 +66,24 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
     svc = str(uuid.uuid4())
     await _insert_legacy(db, 'services', id=svc, org_id=org,
                          branch_id=branch.id, name='test')
-    client = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8))
-    agent = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                 role=UserRole.SUPERVISOR, org_id=org)
-    other_agent = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                       role=UserRole.SUPERVISOR, org_id=other)
-    ordinary = User(phone='+257' + str(uuid.uuid4().int % 10**8).zfill(8),
-                    role=UserRole.AGENT, org_id=org)
-    db.add_all([client, agent, other_agent, ordinary]); await db.flush()
+    # Les utilisateurs aussi : `User` porte désormais `deleted_at`/`deleted_email_hash`
+    # (migration 024), absents d'une base figée à la 017.
+    client = str(uuid.uuid4())
+    agent = str(uuid.uuid4())
+    other_agent = str(uuid.uuid4())
+    ordinary = str(uuid.uuid4())
+    for user_id, role, user_org in (
+        (client, 'CLIENT', None),
+        (agent, 'SUPERVISOR', org),
+        (other_agent, 'SUPERVISOR', other),
+        (ordinary, 'AGENT', org),
+    ):
+        values = {'id': user_id,
+                  'phone': '+257' + str(uuid.uuid4().int % 10**8).zfill(8),
+                  'role': role}
+        if user_org is not None:
+            values['org_id'] = user_org
+        await _insert_legacy(db, 'users', casts={'role': 'userrole'}, **values)
     db.add(Employee(org_id=org, agency_id=branch.id, user_id=agent.id,
                     role=UserRole.SUPERVISOR, status=EmployeeStatus.ACTIVE))
     policy_config = config()
