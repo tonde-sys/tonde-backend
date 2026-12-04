@@ -15,6 +15,7 @@ from app.schemas.auth import (
     UpdateProfileRequest, FcmTokenRequest,
     ChangePasswordRequest,
     ForgotPasswordRequest, ResetPasswordRequest,
+    DeleteAccountRequest,
 )
 from app.services.auth_service import AuthService
 
@@ -283,4 +284,60 @@ async def set_fcm_token(
     return {
         "success": True,
         "message": "Notifications push activées" if body.fcm_token else "Notifications push désactivées",
+    }
+
+
+# ── Suppression et export de compte (Lot 1) ───────────────────────────────────
+
+@router.delete("/me", summary="Supprimer mon compte (anonymisation)")
+@limiter.limit("5/minute")
+async def delete_me(
+    request: Request,
+    body: DeleteAccountRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Supprime le compte de l'utilisateur connecté par anonymisation (conformité Google Play & RGPD).
+
+    Pourquoi l'anonymisation plutôt qu'un DELETE SQL :
+    `tickets.user_id` est en CASCADE. Une suppression réelle effacerait l'historique
+    complet des passages et fausserait les statistiques de l'agence. En anonymisant
+    le compte (`is_active=False`, nom 'Compte supprimé', email/téléphone vidés),
+    l'historique institutionnel reste intègre et le compte devient inaccessible.
+
+    Contraintes de sécurité :
+    - `confirm: 'SUPPRIMER'` obligatoire pour parer aux appels accidentels.
+    - Mot de passe obligatoire si le compte en a un, sinon code OTP par SMS.
+    """
+    service = AuthService(db)
+    return await service.delete_account(
+        current_user,
+        body,
+        ip=client_ip(request),
+        user_agent=user_agent(request),
+    )
+
+
+@router.get("/me/export", summary="Exporter mes données personnelles (droit à la portabilité)")
+@limiter.limit("5/minute")
+async def export_me(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Exporte au format JSON l'ensemble des données personnelles associées au compte.
+
+    Pourquoi cet endpoint :
+    Répond à l'exigence RGPD de droit d'accès et portabilité des données.
+    L'export inclut le profil, les tickets avec leur historique, les retours/avis
+    et le décompte des notifications, en excluant formellement tout jeton d'accès
+    ou secret technique.
+    """
+    service = AuthService(db)
+    data = await service.export_user_data(current_user)
+    return {
+        "success": True,
+        "data": data,
     }

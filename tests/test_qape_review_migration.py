@@ -95,7 +95,10 @@ async def test_legacy_migration_preserves_audit_or_blocks(
         assert first.returncode == 0, "Alembic 017 failed on disposable database"
         op_id, audit_id = await _seed_legacy(url, state=state,
             actor_is_requester=actor_is_requester, action=action)
-        second = _migration(url, 'head', authorize=True)
+        # On cible explicitement 018 : ce test vérifie le garde-fou historique
+        # de la migration QAPE, pas la tête courante (024). Utiliser `head`
+        # rendait l'assertion suivante fausse dès qu'une migration est ajoutée.
+        second = _migration(url, '018_qape_review_generation', authorize=True)
         assert (second.returncode != 0) == blocked, "Unexpected Alembic 018 result"
         engine = create_async_engine(url)
         try:
@@ -158,7 +161,7 @@ async def test_human_code_without_any_audit_blocks_migration(code):
                 op_id = operation.id
         finally:
             await engine.dispose()
-        second = _migration(url, 'head', authorize=True)
+        second = _migration(url, '018_qape_review_generation', authorize=True)
         assert second.returncode != 0, 'missing human audit must block migration'
         assert bool('Ambiguous QAPE human audit' in second.stderr), 'Expected audit guard did not fire'
         engine = create_async_engine(url)

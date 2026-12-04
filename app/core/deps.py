@@ -53,6 +53,12 @@ async def _load_user(user_id: str, db: AsyncSession) -> User:
     user = result.scalar_one_or_none()
 
     if not user or not user.is_active:
+        # Distinguer un compte expressément supprimé par l'utilisateur d'une simple désactivation
+        if user and user.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "ACCOUNT_DELETED", "message": "Ce compte a été supprimé"},
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "USER_NOT_FOUND", "message": "Utilisateur introuvable ou désactivé"},

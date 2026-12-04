@@ -49,6 +49,9 @@ class AuditAction:
     # nouveau statut : c'est la seule preuve de qui a lu/résolu un signalement,
     # et le délai de lecture sert aux statistiques de la file de support.
     FEEDBACK_STATUS_CHANGED = "feedback_status_changed"
+    # Suppression / export de compte (Lot 1)
+    ACCOUNT_DELETED = "account_deleted"
+    ACCOUNT_EXPORTED = "account_exported"
 
 
 class AuditLog(Base):
