@@ -17,7 +17,7 @@ Règles de validation, et pourquoi elles existent :
     évite qu'un client modifié n'y écrive n'importe quoi, et garde les
     statistiques exploitables.
 """
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, field_validator
 
@@ -80,3 +80,18 @@ class CreateFeedbackRequest(BaseModel):
                 f"Plateforme invalide. Valeurs acceptées : {', '.join(sorted(VALID_PLATFORMS))}"
             )
         return lowered
+
+
+class UpdateFeedbackStatusRequest(BaseModel):
+    """
+    Changement de statut demandé par le support.
+
+    Le `Literal` refuse une valeur inconnue dès la validation Pydantic (422) :
+    sans cela, un statut fantôme arriverait jusqu'au service et lèverait un
+    ValueError peu parlant. Les transitions autorisées sont, elles, vérifiées
+    par le service (409 avec code métier).
+    """
+
+    # `received` est accepté par le schéma pour que le SERVICE porte la règle
+    # des transitions et réponde 409 (erreur métier), pas Pydantic en 422.
+    status: Literal["received", "read", "resolved"]

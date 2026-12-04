@@ -1,29 +1,27 @@
 """
-Router Feedback — retours utilisateurs de l'application mobile.
+Router Feedback — retours utilisateurs de l'application mobile et file de support.
 
-  POST  /api/v1/feedback        envoyer un avis, un signalement ou une suggestion
-  GET   /api/v1/feedback/mine   historique « Mes retours »
-  GET   /api/v1/feedback        file de traitement du support (staff)
-  PATCH /api/v1/feedback/{id}   marquer un retour lu ou traité (staff)
+  POST /api/v1/feedback          envoyer un avis, un signalement ou une suggestion
+  GET  /api/v1/feedback/mine     historique « Mes retours » (contrat mobile figé)
+  GET  /api/v1/feedback          file de traitement — SUPER_ADMIN (équipe TONDE)
+  PATCH /api/v1/feedback/{id}    changer le statut — SUPER_ADMIN
+  GET  /api/v1/feedback/stats    volume et délai de lecture — SUPER_ADMIN
 
-Les deux routes client exigent une session : un retour anonyme ne peut être ni
-suivi ni rattaché à un passage, et le quota horaire se compte par compte, pas
-par IP.
-
-Les deux routes staff existent parce que les retours n'étaient consultables que
-par e-mail : un message envoyé quand la boîte SMTP était mal configurée
-n'existait plus nulle part, alors qu'il était bien en base. Une file de
-traitement rend le statut utile — « reçu » ne veut dire quelque chose que si
-quelqu'un peut le faire passer à « traité ».
+Les routes client exigent une session : un retour anonyme ne peut être ni suivi
+ni rattaché à un passage, et le quota horaire se compte par compte, pas par IP.
+Les routes d'administration sont réservées à l'équipe TONDE : les messages sont
+des données personnelles et ne doivent pas être lisibles par un agent d'agence.
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_agent, get_current_user
+from app.core.deps import get_current_super_admin, get_current_user
+from app.models.feedback import FeedbackCategory, FeedbackStatus
 from app.models.user import User
-from app.schemas.feedback import CreateFeedbackRequest
+from app.schemas.feedback import CreateFeedbackRequest, UpdateFeedbackStatusRequest
 from app.services.feedback_service import FeedbackService
 
 router = APIRouter()
@@ -62,48 +60,71 @@ async def list_my_feedback(
     return {"success": True, "data": data}
 
 
-class UpdateFeedbackStatusRequest(BaseModel):
-    """Nouveau statut d'un retour. Le vocabulaire est celui du support."""
-
-    status: str
-
-
-@router.get("", summary="Retours à traiter (staff)")
-async def list_feedback_for_staff(
+@router.get("", summary="File de traitement des retours (support TONDE)")
+async def list_feedback_for_admin(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status_filter: str | None = Query(
-        None, alias="status", description="received, read ou resolved"
-    ),
-    current_user: User = Depends(get_current_agent),
+    status: FeedbackStatus | None = Query(None),
+    category: FeedbackCategory | None = Query(None),
+    org_id: str | None = Query(None),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    admin: User = Depends(get_current_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
-    File de traitement : les retours visibles par l'agent connecté.
+    Retours de toutes les organisations, les plus récents d'abord.
 
-    Un agent de guichet ne voit que son organisation ; un administrateur voit
-    aussi les retours sur l'application elle-même (ceux sans organisation).
-    Le bloc `counts` donne le nombre par statut, pour afficher le badge « non
-    lus » sans requête supplémentaire.
+    Filtres combinables : `status`, `category`, `org_id`, `date_from`, `date_to`.
+    `org_id` absent signifie « toutes », y compris les retours sans organisation
+    (clients inscrits par téléphone). Les autres rôles reçoivent 403 : un agent
+    d'agence ne doit pas lire les signalements des autres institutions.
     """
-    data = await FeedbackService(db).list_for_staff(
-        current_user, page, page_size, status_filter
+    data = await FeedbackService(db).list_for_admin(
+        page=page,
+        page_size=page_size,
+        status=status,
+        category=category,
+        org_id=org_id,
+        date_from=date_from,
+        date_to=date_to,
     )
     return {"success": True, "data": data}
 
 
-@router.patch("/{feedback_id}", summary="Marquer un retour lu ou traité")
+@router.get("/stats", summary="Statistiques de traitement des retours")
+async def feedback_stats(
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    org_id: str | None = Query(None),
+    admin: User = Depends(get_current_super_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Volume par catégorie et par statut, et délai médian de lecture.
+
+    `org_id` absent agrège toutes les organisations, comme la liste : le
+    SUPER_ADMIN n'a pas d'organisation propre et les retours sans organisation
+    doivent rester visibles.
+    """
+    data = await FeedbackService(db).get_stats(
+        date_from=date_from, date_to=date_to, org_id=org_id
+    )
+    return {"success": True, "data": data}
+
+
+@router.patch("/{feedback_id}", summary="Changer le statut d'un retour")
 async def update_feedback_status(
     feedback_id: str,
     body: UpdateFeedbackStatusRequest,
-    current_user: User = Depends(get_current_agent),
+    admin: User = Depends(get_current_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
-    Fait avancer un retour dans la file de traitement.
+    Fait évoluer le statut selon les transitions autorisées.
 
-    404 si le retour n'existe pas ou appartient à une autre organisation —
-    même réponse dans les deux cas, pour ne pas laisser sonder les identifiants.
+    `RECEIVED → READ`, `READ → RESOLVED` et `RECEIVED → RESOLVED` sont permis.
+    Toute autre transition répond 409 `FEEDBACK_INVALID_TRANSITION`. Le premier
+    passage en READ renseigne `read_at`, que le client voit dans `/mine`.
     """
-    data = await FeedbackService(db).set_status(current_user, feedback_id, body.status)
+    data = await FeedbackService(db).change_status(feedback_id, FeedbackStatus(body.status), admin)
     return {"success": True, "data": data}
