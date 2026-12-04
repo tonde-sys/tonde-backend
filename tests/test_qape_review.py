@@ -84,14 +84,14 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
         if user_org is not None:
             values['org_id'] = user_org
         await _insert_legacy(db, 'users', casts={'role': 'userrole'}, **values)
-    db.add(Employee(org_id=org, agency_id=branch.id, user_id=agent.id,
+    db.add(Employee(org_id=org, agency_id=branch.id, user_id=agent,
                     role=UserRole.SUPERVISOR, status=EmployeeStatus.ACTIVE))
     policy_config = config()
     policy_config['redis_unavailable'] = mode
     db.add(AbusePolicy(org_id=org, service_id=svc, version=1,
                        enabled=True, config=policy_config))
     await db.commit()
-    ids = org, other, branch.id, svc, client.id, agent.id, other_agent.id, ordinary.id
+    ids = org, other, branch.id, svc, client, agent, other_agent, ordinary
     return ids
 
 
