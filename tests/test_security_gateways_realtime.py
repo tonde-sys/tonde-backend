@@ -467,9 +467,100 @@ async def test_fcm_unregistered_device_raises_token_invalid(firebase, monkeypatc
 
 @pytest.mark.asyncio
 async def test_fcm_server_error_raises_delivery_error(firebase, monkeypatch):
-    mock_httpx(monkeypatch, fcm_gateway, fcm_handler([], 503, "unavailable"))
+    calls: list = []
+    mock_httpx(monkeypatch, fcm_gateway, fcm_handler(calls, 503, "unavailable"))
+    monkeypatch.setattr(fcm_gateway.asyncio, "sleep", AsyncMock())
+
     with pytest.raises(fcm_gateway.FcmDeliveryError):
         await fcm_gateway.send_push("jeton", "t", "b")
+
+    sends = [c for c in calls if "messages:send" in str(c.url)]
+    assert len(sends) == fcm_gateway._MAX_ATTEMPTS, "une panne transitoire est réessayée"
+
+
+@pytest.mark.asyncio
+async def test_fcm_retries_a_transient_error_then_succeeds(firebase, monkeypatch):
+    """
+    Un 503 passager ne doit pas coûter son tour au client.
+
+    FCM répond 503 quand il est saturé. Avant, la réponse était traitée comme
+    un échec définitif : la notification était perdue et le guichet appelait
+    le suivant sans que personne ne se présente.
+    """
+    responses = [
+        httpx.Response(503, text="unavailable"),
+        httpx.Response(200, json={}),
+    ]
+    sends: list = []
+
+    def handler(request: httpx.Request):
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "ya29.token", "expires_in": 3600})
+        sends.append(request)
+        return responses.pop(0)
+
+    mock_httpx(monkeypatch, fcm_gateway, handler)
+    monkeypatch.setattr(fcm_gateway.asyncio, "sleep", AsyncMock())
+
+    await fcm_gateway.send_push("jeton", "t", "b")
+
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_fcm_honours_retry_after_when_quota_is_exceeded(firebase, monkeypatch):
+    """
+    Une rafale de notifications se fait limiter (429). Le délai annoncé par
+    Google est respecté au lieu d'un délai inventé : réessayer trop tôt ne
+    fait qu'allonger le blocage.
+    """
+    responses = [
+        httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            text='{"error":{"status":"QUOTA_EXCEEDED"}}',
+        ),
+        httpx.Response(200, json={}),
+    ]
+    delays: list = []
+
+    def handler(request: httpx.Request):
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "ya29.token", "expires_in": 3600})
+        return responses.pop(0)
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    mock_httpx(monkeypatch, fcm_gateway, handler)
+    monkeypatch.setattr(fcm_gateway.asyncio, "sleep", fake_sleep)
+
+    await fcm_gateway.send_push("jeton", "t", "b")
+
+    assert delays == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_fcm_malformed_payload_is_not_mistaken_for_a_dead_token(firebase, monkeypatch):
+    """
+    Un message malformé ne doit jamais faire supprimer les appareils.
+
+    `INVALID_ARGUMENT` sort aussi pour un payload invalide (notre bug). Le
+    prendre pour un jeton mort effacerait le téléphone de tous les clients à la
+    première régression de format — exactement au moment où on notifie le plus.
+    """
+    mock_httpx(
+        monkeypatch, fcm_gateway,
+        fcm_handler(
+            [], 400,
+            '{"error":{"status":"INVALID_ARGUMENT","message":"Invalid JSON payload received."}}',
+        ),
+    )
+
+    with pytest.raises(fcm_gateway.FcmDeliveryError) as exc:
+        await fcm_gateway.send_push("jeton", "t", "b")
+
+    assert not isinstance(exc.value, fcm_gateway.FcmTokenInvalid)
 
 
 @pytest.mark.asyncio

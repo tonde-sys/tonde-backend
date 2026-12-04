@@ -12,8 +12,10 @@ obtenu à partir d'un compte de service Firebase :
 Configuration : FIREBASE_PROJECT_ID + FIREBASE_SERVICE_ACCOUNT_JSON (contenu JSON ou
 chemin du fichier). En développement : aucun appel réseau, le push est journalisé.
 """
+import asyncio
 import json
 import logging
+import random
 import time
 from pathlib import Path
 
@@ -28,6 +30,17 @@ _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 _TIMEOUT_SECONDS = 10.0
 _TOKEN_REFRESH_MARGIN_SECONDS = 120
+
+# ── Politique de réessai ──────────────────────────────────────────────────────
+# FCM limite le débit par projet et répond 429 (QUOTA_EXCEEDED) ou 503
+# (UNAVAILABLE) quand la rafale est trop forte. Sans réessai, le message est
+# simplement perdu : le client n'apprend jamais que son tour est venu. Ces
+# codes sont donc rejoués avec un délai croissant et une gigue aléatoire, pour
+# que des centaines d'envois simultanés ne repartent pas tous au même instant.
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_MAX_ATTEMPTS = 3
+_BACKOFF_BASE_SECONDS = 0.5
+_MAX_RETRY_DELAY_SECONDS = 8.0
 
 # Jeton d'accès en cache : (jeton, timestamp d'expiration)
 _cached_token: tuple[str, float] | None = None
@@ -225,9 +238,62 @@ def build_message(
     }
 
 
+def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
+    """
+    Délai avant le réessai [attempt] (1-indexé).
+
+    `Retry-After` est prioritaire quand FCM le fournit : Google sait mieux que
+    nous quand son quota se libère. La gigue évite qu'une rafale d'envois
+    reparte toute au même instant et se fasse limiter de nouveau.
+    """
+    if response is not None:
+        raw = response.headers.get("Retry-After")
+        if raw:
+            try:
+                return min(float(raw), _MAX_RETRY_DELAY_SECONDS)
+            except ValueError:
+                pass
+    base = _BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+    return min(base, _MAX_RETRY_DELAY_SECONDS) + random.uniform(0, 0.25)
+
+
+def _error_status(response: httpx.Response) -> str:
+    """Code d'erreur FCM (`UNREGISTERED`, `QUOTA_EXCEEDED`…), ou chaîne vide."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    status = error.get("status")
+    return status if isinstance(status, str) else ""
+
+
+def _is_invalid_token(response: httpx.Response, status: str) -> bool:
+    """
+    Vrai si FCM dit que **ce jeton** n'existe plus.
+
+    On ne se fie pas à `INVALID_ARGUMENT` seul : ce code sort aussi quand le
+    message lui-même est malformé, et le prendre pour un jeton mort
+    supprimerait les appareils de tous les utilisateurs à la première
+    régression de format. Seuls les marqueurs propres au jeton comptent.
+    """
+    text = response.text.lower()
+    return (
+        status in ("UNREGISTERED", "NOT_FOUND")
+        or "unregistered" in text
+        or "registration token" in text
+    )
+
+
 async def send_push(token: str, title: str, body: str, data: dict[str, str] | None = None) -> None:
     """
     Envoie une notification push à un appareil.
+
+    Les réponses transitoires de FCM (429, 5xx) sont rejouées jusqu'à
+    [_MAX_ATTEMPTS] fois : sans cela, une rafale de notifications perdait
+    silencieusement les messages que Google n'avait pas encore acceptés.
 
     Args:
         token: Jeton FCM de l'appareil
@@ -245,24 +311,49 @@ async def send_push(token: str, title: str, body: str, data: dict[str, str] | No
         return
 
     message = {"message": build_message(token, title, body, data)}
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
-            access_token = await _access_token(client)
-            response = await client.post(
-                f"https://fcm.googleapis.com/v1/projects/{settings.FIREBASE_PROJECT_ID}/messages:send",
-                headers={"Authorization": f"Bearer {access_token}"},
-                json=message,
-            )
-    except FcmNotConfigured:
-        raise
-    except (httpx.HTTPError, KeyError, ValueError) as exc:
-        raise FcmDeliveryError(f"Échec d'appel FCM : {exc}") from exc
+    url = (
+        f"https://fcm.googleapis.com/v1/projects/"
+        f"{settings.FIREBASE_PROJECT_ID}/messages:send"
+    )
 
-    if response.status_code == 200:
-        return
-    # 404 UNREGISTERED / 400 INVALID_ARGUMENT sur le jeton : l'appareil n'existe plus
-    if response.status_code in (400, 404) and any(
-        marker in response.text for marker in ("UNREGISTERED", "INVALID_ARGUMENT", "NOT_FOUND")
-    ):
-        raise FcmTokenInvalid(f"Jeton FCM invalide : {response.text[:200]}")
-    raise FcmDeliveryError(f"FCM a répondu {response.status_code} : {response.text[:200]}")
+    # Un seul client pour toutes les tentatives : la connexion TLS est payée
+    # une fois, pas à chaque réessai.
+    async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                access_token = await _access_token(client)
+                response = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    json=message,
+                )
+            except FcmNotConfigured:
+                raise
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                # Panne réseau ou échange de jeton refusé : on ne réessaie pas.
+                # Le guichet attend cette réponse pour appeler le client
+                # suivant ; trois délais de dix secondes le bloqueraient plus
+                # longtemps que la panne elle-même.
+                raise FcmDeliveryError(f"Échec d'appel FCM : {exc}") from exc
+
+            if response.status_code == 200:
+                return
+
+            status = _error_status(response)
+            if response.status_code in (400, 404) and _is_invalid_token(response, status):
+                raise FcmTokenInvalid(f"Jeton FCM invalide : {response.text[:200]}")
+
+            if response.status_code in _RETRYABLE_STATUS and attempt < _MAX_ATTEMPTS:
+                delay = _retry_delay(attempt, response)
+                logger.warning(
+                    f"[FCM] {response.status_code} {status or 'transitoire'} — "
+                    f"réessai dans {delay:.1f}s [{attempt}/{_MAX_ATTEMPTS - 1}]"
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            raise FcmDeliveryError(
+                f"FCM a répondu {response.status_code} : {response.text[:200]}"
+            )
+
+    raise FcmDeliveryError("Échec d'envoi FCM après plusieurs tentatives")
