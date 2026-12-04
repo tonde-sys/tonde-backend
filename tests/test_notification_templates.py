@@ -3,7 +3,7 @@ Lot 3 — Notifications dans la langue du client.
 
 Ce que ces tests protègent, dans l'ordre d'importance :
 
-1. Chacun des 8 événements a ses 3 traductions (fr, en, rn). Un oubli de clé
+1. Chacun des 9 événements a ses 3 traductions (fr, en, rn). Un oubli de clé
    ne doit pas se transformer en message vide ou en clé Python affichée au client.
 2. Chaque texte tient en UN segment GSM-7 : au-delà, l'opérateur facture deux
    SMS et le client reçoit un message coupé au pire endroit.
@@ -35,15 +35,16 @@ CONTEXT = {
     "counter_name": "Guichet 1",
     "seconds_left": 60,
     "wait_minutes": 45,
+    "minutes_left": 120,
     "reason": "cloture par l'agence",
 }
 
 
 # ── 1. Complétude du catalogue ────────────────────────────────────────────────
 
-def test_catalogue_couvre_huit_evenements_et_trois_langues():
+def test_catalogue_couvre_tous_les_evenements_et_trois_langues():
     """Aucun événement ne doit manquer sa traduction : le client lit en direct."""
-    assert len(EVENTS) == 8
+    assert len(EVENTS) == 9
     assert set(LANGUAGES) == {"fr", "en", "rn"}
     for event in EVENTS:
         for language in LANGUAGES:

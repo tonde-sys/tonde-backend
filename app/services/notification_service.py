@@ -8,7 +8,7 @@ Responsabilités :
   - Exposer des méthodes de trigger liées aux événements tickets
   - Exposer la boîte de réception in-app (liste, non-lues, marquer comme lu)
 
-Triggers (8 événements traduits via `notification_templates`) :
+Triggers (9 événements traduits via `notification_templates`) :
   - notify_ticket_called()    → SMS + FCM quand le ticket est appelé
   - notify_absent_warning()   → FCM avant le passage automatique en ABSENT
   - notify_ticket_absent()    → FCM + in-app quand le client est déclaré absent
@@ -17,6 +17,7 @@ Triggers (8 événements traduits via `notification_templates`) :
   - notify_ticket_transferred() → FCM + in-app quand le ticket change de guichet
   - notify_ticket_done()      → in-app quand le service est terminé
   - notify_long_wait_alert()  → SMS si l'attente dépasse le seuil de la branch
+  - notify_eta_milestone()    → push + in-app à 2h / 1h / 30min estimés
 
 Chaque texte est choisi selon `user.language` (fr/en/rn, repli fr). Aucun message
 destiné au client n'est écrit ici : le catalogue est la source unique, ce qui
@@ -180,6 +181,29 @@ class NotificationService:
             ticket.org_id, user.id, ticket.id, user.phone,
             render("long_wait", user.language, **ctx),
         )
+
+    async def notify_eta_milestone(
+        self, ticket: Ticket, minutes_left: int, *, send_sms: bool = False
+    ) -> None:
+        """Rappel « il vous reste environ X min » basé sur l'ETA AWTE.
+
+        Le push et l'in-app sont toujours envoyés : contrairement à l'alerte
+        d'attente longue, ce rappel n'est pas un coût SMS et doit atteindre un
+        client même sans numéro (compte e-mail). Le SMS reste optionnel et est
+        piloté par `Branch.enable_sms_reminders` côté TicketService.
+        """
+        user = await self._get_user(ticket.user_id)
+        if not user:
+            return
+        await self._notify_in_app_and_push(
+            "eta_milestone", ticket, user, minutes_left=minutes_left
+        )
+        if send_sms and user.phone:
+            ctx = self._context(ticket, minutes_left=minutes_left)
+            await self._send_sms(
+                ticket.org_id, user.id, ticket.id, user.phone,
+                render("eta_milestone", user.language, **ctx),
+            )
 
     # ── Boîte de réception in-app ─────────────────────────────────────────────
 

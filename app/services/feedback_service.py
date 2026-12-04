@@ -32,7 +32,7 @@ from app.models.audit_log import AuditAction
 from app.models.feedback import Feedback, FeedbackCategory, FeedbackStatus
 from app.models.organization import Organization
 from app.models.ticket import Ticket
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.feedback import CreateFeedbackRequest
 from app.services import email_gateway
 from app.services.audit_service import AuditService
@@ -215,6 +215,42 @@ class FeedbackService:
             "has_next": page * page_size < total,
         }
 
+    async def list_for_organization(
+        self,
+        org_id: str | None,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: FeedbackStatus | None = None,
+    ) -> dict:
+        """Vue du poste de guichet : retours de l'organisation de l'acteur seulement.
+
+        La route globale `/feedback` reste réservée à l'équipe TONDE. Le desktop
+        est un acteur d'organisation : lui donner la vue globale exposerait les
+        messages personnels des clients des autres institutions. Ici `org_id`
+        vient toujours du jeton (jamais d'un paramètre de requête), donc un
+        responsable d'agence ne peut pas élargir son périmètre.
+
+        `counts` est calculé sur TOUS les statuts de l'organisation, pas sur la
+        page courante : les onglets « Reçus / Lus / Traités » doivent rester
+        justes même quand un filtre est actif.
+        """
+        data = await self.list_for_admin(
+            page=page, page_size=page_size, status=status, org_id=org_id
+        )
+        filters = [] if org_id is None else [Feedback.org_id == org_id]
+        counts = {value.value: 0 for value in FeedbackStatus}
+        for value, count in (
+            await self.db.execute(
+                select(Feedback.status, func.count(Feedback.id))
+                .where(*filters)
+                .group_by(Feedback.status)
+            )
+        ).all():
+            counts[value.value] = count
+        data["counts"] = counts
+        return data
+
     async def change_status(
         self,
         feedback_id: str,
@@ -245,6 +281,16 @@ class FeedbackService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"code": "FEEDBACK_NOT_FOUND", "message": "Retour introuvable."},
             )
+
+        # Un responsable d'agence ou d'organisation ne traite que les retours de
+        # sa propre institution. On répond 404 (et non 403) pour ne pas révéler
+        # l'existence d'un retour chez un autre tenant.
+        if actor.role != UserRole.SUPER_ADMIN:
+            if not actor.org_id or feedback.org_id != actor.org_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"code": "FEEDBACK_NOT_FOUND", "message": "Retour introuvable."},
+                )
 
         previous = feedback.status
 

@@ -130,8 +130,8 @@ class QueueScheduler:
         """
         now_ts = now_ts if now_ts is not None else time.time()
         self.last_run_at = now_ts
-        stats = {"warnings": 0, "absent": 0, "expired": 0, "alerts": 0, "repaired": 0,
-                 "published": 0}
+        stats = {"warnings": 0, "absent": 0, "expired": 0, "alerts": 0,
+                 "eta_milestones": 0, "repaired": 0, "published": 0}
 
         # PostgreSQL leasing (SKIP LOCKED) works even when Redis is unavailable.
         # Separate sessions ensure a claim is durable before any Redis call.
@@ -164,6 +164,7 @@ class QueueScheduler:
                     expired = await service.expire_stale_tickets()
                     stats["expired"] = sum(expired.values())
                     stats["alerts"] = await service.alert_long_waits()
+                    stats["eta_milestones"] = await service.alert_eta_milestones()
                     # Auto-réparation des files (constat P1-11) : tout ticket WAITING
                     # absent du ZSET y est réinséré avec son score d'origine.
                     # PostgreSQL reste la source de vérité ; ZADD NX ne touche

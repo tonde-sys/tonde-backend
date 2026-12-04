@@ -23,8 +23,8 @@ from datetime import datetime, timezone
 LANGUAGES = ("fr", "en", "rn")
 DEFAULT_LANGUAGE = "fr"
 
-# Les 8 événements du lot 3. `cancelled` et `transferred` n'avaient pas encore
-# de texte : ils sont ajoutés ici pour que la file de traduction soit complète.
+# Les événements traduits du service. `cancelled` et `transferred` n'avaient pas
+# encore de texte ; `eta_milestone` couvre les rappels « il vous reste 2h/1h/30min ».
 EVENTS = (
     "ticket_called",
     "absent_warning",
@@ -34,6 +34,7 @@ EVENTS = (
     "transferred",
     "done",
     "long_wait",
+    "eta_milestone",
 )
 
 # Chaque template est une chaîne `%`-formatable. Les placeholders sont volontai-
@@ -79,6 +80,11 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "en": "TONDE - Your ticket {ticket_number} has waited {wait_minutes} min. You will be called soon. Stay available.",
         "rn": "TONDE - Itike yawe {ticket_number} imaze {wait_minutes} min. Iza kuhamagarwa vuba. Ube hafi.",
     },
+    "eta_milestone": {
+        "fr": "TONDE - Il vous reste environ {minutes_left} min pour le ticket {ticket_number}. Restez disponible.",
+        "en": "TONDE - About {minutes_left} min left for ticket {ticket_number}. Stay available.",
+        "rn": "TONDE - Hari iminota {minutes_left} isigaye kuri itike yawe {ticket_number}. Beza hafi.",
+    },
 }
 
 # Titres des notifications push / in-app. Ils ne sont pas des SMS, mais doivent
@@ -123,6 +129,11 @@ TITLES: dict[str, dict[str, str]] = {
         "fr": "Longue attente - {ticket_number}",
         "en": "Long wait - {ticket_number}",
         "rn": "Kurindira kure - {ticket_number}",
+    },
+    "eta_milestone": {
+        "fr": "Rappel - {ticket_number}",
+        "en": "Reminder - {ticket_number}",
+        "rn": "Kwibutsa - {ticket_number}",
     },
 }
 

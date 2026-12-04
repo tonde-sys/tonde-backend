@@ -97,6 +97,11 @@ ACTIVE_STATUSES: list[TicketStatus] = [
 ]
 
 # Mapping status → QueueLogAction pour l'audit trail
+# Paliers de rappel « il vous reste ... ». Ordre croissant volontaire : un ticket
+# dont l'ETA passe brutalement à 20 min reçoit le rappel 30 min, pas les trois.
+# Les paliers déjà envoyés sont mémorisés dans Redis (`mark_once`).
+ETA_MILESTONES_MINUTES: tuple[int, ...] = (30, 60, 120)
+
 STATUS_TO_LOG_ACTION: dict[TicketStatus, QueueLogAction] = {
     TicketStatus.CALLED:      QueueLogAction.TICKET_CALLED,
     TicketStatus.SERVING:     QueueLogAction.TICKET_SERVING,
@@ -2330,6 +2335,73 @@ class TicketService:
                 sent += 1
             except Exception as exc:
                 logger.error(f"Alerte attente longue échouée pour {ticket.id}: {exc}")
+        return sent
+
+    async def alert_eta_milestones(self, limit: int = 500) -> int:
+        """Rappelle le client à 2h, 1h et 30min de l'heure estimée de son tour.
+
+        L'attente déjà écoulée (`alert_long_waits`) ne dit rien du temps restant :
+        le rappel « il vous reste ... » utilise donc la prévision AWTE courante.
+        Un seul palier est envoyé par passage : le premier seuil supérieur ou
+        égal à l'ETA (25 min → 30 min, 110 min → 2h). Chaque palier est
+        dédupliqué 24 h dans Redis. Le SMS n'est ajouté que
+        pour les agences ayant activé les rappels ; le push et l'in-app restent
+        la voie par défaut.
+
+        Returns:
+            Nombre de rappels envoyés.
+        """
+        result = await self.db.execute(
+            select(Ticket, Branch.enable_sms_reminders)
+            .join(Branch, Branch.id == Ticket.agency_id)
+            .where(
+                Ticket.status == TicketStatus.WAITING,
+                Ticket.service_id.is_not(None),
+            )
+            .limit(limit)
+        )
+        rows = result.all()
+        if not rows:
+            return 0
+
+        service_ids = {ticket.service_id for ticket, _ in rows}
+        services = (await self.db.scalars(
+            select(Service).where(Service.id.in_(service_ids))
+        )).all()
+        if not services:
+            return 0
+        estimates = await EtaEstimator(self.db).estimate_many(services)
+
+        sent = 0
+        from app.services.notification_service import NotificationService
+
+        service = NotificationService(self.db)
+        for ticket, sms_enabled in rows:
+            estimate = estimates.get(ticket.service_id)
+            if estimate is None:
+                continue
+            minutes_left = estimate.ticket_minutes.get(ticket.id)
+            if minutes_left is None or minutes_left < 1:
+                continue
+            milestone = next(
+                (value for value in ETA_MILESTONES_MINUTES if minutes_left <= value),
+                None,
+            )
+            if milestone is None:
+                continue
+            if not await mark_once(
+                f"eta-milestone:{ticket.id}:{milestone}", 24 * 3600
+            ):
+                continue
+            try:
+                await service.notify_eta_milestone(
+                    ticket, milestone, send_sms=bool(sms_enabled)
+                )
+                sent += 1
+            except Exception as exc:
+                logger.error(
+                    f"Rappel ETA échoué pour {ticket.id} (palier {milestone} min): {exc}"
+                )
         return sent
 
     # ══ File Redis : reconstruction et diffusion ═══════════════════════════════

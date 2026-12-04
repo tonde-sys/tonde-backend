@@ -14,13 +14,17 @@ des données personnelles et ne doivent pas être lisibles par un agent d'agence
 """
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_super_admin, get_current_user
+from app.core.deps import (
+    get_current_admin_agency,
+    get_current_super_admin,
+    get_current_user,
+)
 from app.models.feedback import FeedbackCategory, FeedbackStatus
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.feedback import CreateFeedbackRequest, UpdateFeedbackStatusRequest
 from app.services.feedback_service import FeedbackService
 
@@ -88,6 +92,54 @@ async def list_feedback_for_admin(
         org_id=org_id,
         date_from=date_from,
         date_to=date_to,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/organization", summary="Retours de mon organisation (poste de guichet)")
+async def list_feedback_for_organization(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: FeedbackStatus | None = Query(None),
+    admin: User = Depends(get_current_admin_agency),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """File de traitement visible par un responsable d'agence ou d'organisation.
+
+    Le périmètre est derivé du jeton, jamais d'un `org_id` envoyé par le client :
+    c'est ce qui distingue cette route de la file globale `GET /feedback`.
+    `SUPER_ADMIN` n'a pas d'organisation et conserve la vue de toutes les
+    institutions sur cette route également.
+    """
+    org_id = None if admin.role == UserRole.SUPER_ADMIN else admin.org_id
+    if org_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ORGANIZATION_REQUIRED",
+                "message": "Ce compte n'est rattaché à aucune organisation.",
+            },
+        )
+    data = await FeedbackService(db).list_for_organization(
+        org_id, page=page, page_size=page_size, status=status
+    )
+    return {"success": True, "data": data}
+
+
+@router.patch("/organization/{feedback_id}", summary="Traiter un retour de mon organisation")
+async def update_organization_feedback_status(
+    feedback_id: str,
+    body: UpdateFeedbackStatusRequest,
+    admin: User = Depends(get_current_admin_agency),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Fait avancer un retour de l'organisation de l'acteur.
+
+    La vérification d'appartenance est faite dans le service : un retour d'une
+    autre institution répond 404, sans laisser deviner son existence.
+    """
+    data = await FeedbackService(db).change_status(
+        feedback_id, FeedbackStatus(body.status), admin
     )
     return {"success": True, "data": data}
 

@@ -355,6 +355,7 @@ async def test_la_maintenance_du_scheduler_repare_les_files():
          patch("app.services.queue_scheduler.TicketService") as service_cls:
         service_cls.return_value.expire_stale_tickets = AsyncMock(return_value={})
         service_cls.return_value.alert_long_waits = AsyncMock(return_value=0)
+        service_cls.return_value.alert_eta_milestones = AsyncMock(return_value=0)
         service_cls.return_value.repair_open_branches = AsyncMock(return_value=2)
 
         stats = await scheduler.run_once(now_ts=NOW.timestamp())

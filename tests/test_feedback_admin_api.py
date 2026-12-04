@@ -99,6 +99,60 @@ async def test_super_admin_peut_lire_la_file(api, db_session):
     assert resp.json()["data"]["total"] == 1
 
 
+@pytest.mark.asyncio
+async def test_responsable_organisation_voit_uniquement_ses_retours(api, db_session):
+    """Le desktop lit cette route : le périmètre vient du jeton, pas du client."""
+    org = await make_org(db_session)
+    other_org = await make_org(db_session)
+    admin = await make_user(db_session, role=UserRole.ADMIN_ORG, org_id=org.id)
+    own = await _seed_feedback(db_session, org_id=org.id)
+    await _seed_feedback(db_session, org_id=other_org.id)
+    await _seed_feedback(db_session, org_id=org.id, status=FeedbackStatus.READ)
+
+    resp = await api.get(
+        "/api/v1/feedback/organization?page_size=50", headers=auth(admin)
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["total"] == 2
+    assert data["counts"] == {"received": 1, "read": 1, "resolved": 0}
+    assert own.id in {item["id"] for item in data["items"]}
+    assert all(item["org_id"] == org.id for item in data["items"])
+
+    # Un agent du guichet ne peut pas ouvrir la file même pour sa propre org.
+    agent = await make_user(db_session, role=UserRole.AGENT, org_id=org.id)
+    denied = await api.get("/api/v1/feedback/organization", headers=auth(agent))
+    assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_responsable_organisation_ne_traite_pas_un_retour_etranger(api, db_session):
+    """Le PATCH org-scoped protège le tenant_other via un 404 neutre."""
+    org = await make_org(db_session)
+    other_org = await make_org(db_session)
+    admin = await make_user(db_session, role=UserRole.ADMIN_ORG, org_id=org.id)
+    own = await _seed_feedback(db_session, org_id=org.id)
+    foreign = await _seed_feedback(db_session, org_id=other_org.id)
+
+    denied = await api.patch(
+        f"/api/v1/feedback/organization/{foreign.id}",
+        headers=auth(admin),
+        json={"status": "read"},
+    )
+    assert denied.status_code == 404
+    assert denied.json()["detail"]["code"] == "FEEDBACK_NOT_FOUND"
+    await db_session.refresh(foreign)
+    assert foreign.status == FeedbackStatus.RECEIVED
+
+    ok = await api.patch(
+        f"/api/v1/feedback/organization/{own.id}",
+        headers=auth(admin),
+        json={"status": "read"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["data"]["status"] == "read"
+
+
 # ── 2. Transitions ────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
