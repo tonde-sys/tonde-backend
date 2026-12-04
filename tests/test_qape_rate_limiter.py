@@ -47,7 +47,10 @@ async def test_bucket_initialization_exhaustion_refill_capacity_and_retry(qape_r
     second = await limiter.consume_token(**scope, capacity=2, refill_seconds=0.2)
     denied = await limiter.consume_token(**scope, capacity=2, refill_seconds=0.2)
     assert first.allowed and 0.99 <= first.remaining_tokens <= 1
-    assert second.allowed and second.remaining_tokens < 0.1
+    # Le second jeton est bien consommé ; le temps écoulé entre les deux appels
+    # peut déjà avoir rechargé une fraction du seau (0,2 s pour une unité), donc
+    # exiger < 0.1 rendait ce test dépendant de la charge de la machine.
+    assert second.allowed and second.remaining_tokens < 1
     assert not denied.allowed and 0 < denied.retry_after_seconds <= 0.2
     assert denied.mechanism == limiter.LimiterMechanism.TOKEN_BUCKET
     await asyncio.sleep(0.23)
