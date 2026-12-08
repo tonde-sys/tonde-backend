@@ -378,6 +378,16 @@ async def test_services_publics_portent_le_monde_en_attente(api, db_session):
     assert len(items) == 1
     assert items[0]["id"] == service.id
     assert items[0]["waiting_count"] == 1
+    # Le choix du service doit aussi pouvoir montrer l'ETA avant la création
+    # du ticket. Une ETA absente est explicite et ne bloque pas la découverte.
+    assert "estimated_wait_minutes" in items[0]
+    assert items[0]["estimated_wait_minutes"] is None or isinstance(
+        items[0]["estimated_wait_minutes"], int
+    )
+    assert items[0]["estimated_wait_confidence"] in {
+        "high", "medium", "low", "unavailable"
+    }
+    assert "eta_calculated_at" in items[0]
 
     # La route existait déjà : enrichir ne doit pas appauvrir. `created_at`
     # était exposé par `ServiceService.list`, et le retirer casserait un

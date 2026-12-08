@@ -223,7 +223,12 @@ class PublicQueueService:
         )).scalars().all()
 
         waiting: dict[str, int] = {}
+        estimates = {}
         if services:
+            try:
+                estimates = await TicketService(self.db).estimate_service_queues(services)
+            except Exception as exc:  # ETA indisponible ne bloque pas la découverte publique
+                logger.warning("AWTE indisponible pour la liste des services (%s)", exc)
             rows = (await self.db.execute(
                 select(Ticket.service_id, func.count(Ticket.id))
                 .where(
@@ -249,6 +254,18 @@ class PublicQueueService:
                 # consommateur existant pour un champ que personne ne lit ici.
                 "created_at": service.created_at.isoformat() if service.created_at else None,
                 "waiting_count": waiting.get(service.id, 0),
+                # La prévision du prochain ticket est visible avant que le client
+                # ne confirme la prise de ticket. None signifie capacité inconnue.
+                "estimated_wait_minutes": (
+                    estimates[service.id].next_ticket_minutes if service.id in estimates else None
+                ),
+                "estimated_wait_confidence": (
+                    estimates[service.id].next_ticket.confidence if service.id in estimates else "unavailable"
+                ),
+                "eta_calculated_at": (
+                    estimates[service.id].calculated_at.isoformat()
+                    if service.id in estimates and estimates[service.id].calculated_at else None
+                ),
             }
             for service in services
         ]
