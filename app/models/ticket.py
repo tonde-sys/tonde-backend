@@ -36,6 +36,25 @@ class TicketPriority(str, enum.Enum):
     EMERGENCY = "emergency"  # Urgence médicale
 
 
+class TicketSource(str, enum.Enum):
+    APP   = "app"     # Pris sur le mobile par son propriétaire
+    PAPER = "paper"   # Imprimé par l'agence (borne, accueil) — sans propriétaire à l'émission
+
+
+# Un ticket papier se rattache à un compte tant qu'il attend ou vient d'être
+# appelé : au-delà (servi, clos, absent), le rattacher n'apporte rien au client.
+PAPER_CLAIMABLE_STATUSES = (TicketStatus.WAITING, TicketStatus.CALLED)
+
+
+def is_paper_claimable(ticket: "Ticket") -> bool:
+    """Ticket papier encore sans propriétaire et dans un état rattachable."""
+    return (
+        ticket.user_id is None
+        and ticket.source == TicketSource.PAPER.value
+        and ticket.status in PAPER_CLAIMABLE_STATUSES
+    )
+
+
 # Scores de priorité pour Redis Sorted Set
 # Plus le score est bas, plus le ticket passe vite
 PRIORITY_SCORES: dict[TicketPriority, int] = {
@@ -116,7 +135,10 @@ class Ticket(Base):
         # tombait, la création répondait 503 — l'invariant tenait, la
         # disponibilité non. Cet index rend l'invariant STRUCTUREL (deux
         # instances ne peuvent pas le violer) et la création indépendante de
-        # Redis. `user_id` est NOT NULL : aucun ticket n'échappe au prédicat.
+        # Redis. `user_id` est NULL pour un ticket papier non rattaché
+        # (migration 025) : PostgreSQL ne compare pas les NULL dans un index
+        # unique, donc les tickets papier n'entrent pas en conflit entre eux,
+        # et un ticket rattaché retombe sous l'invariant.
         Index(
             "uq_tickets_active_per_user",
             "user_id",
@@ -159,8 +181,14 @@ class Ticket(Base):
     )
 
     # ── Relations ─────────────────────────────────────────────
-    user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE")
+    # NULL : ticket papier pas encore rattaché à un compte (migration 025).
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    # Origine du ticket — chaîne stable (pas un enum PostgreSQL), voir TicketSource.
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TicketSource.APP.value,
+        server_default=TicketSource.APP.value,
     )
     agency_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("branches.id", ondelete="CASCADE")

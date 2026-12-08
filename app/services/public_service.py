@@ -20,7 +20,7 @@ from app.core.redis import get_queue_size
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
 from app.models.organization import Organization
-from app.models.ticket import Ticket, TicketStatus
+from app.models.ticket import Ticket, TicketStatus, is_paper_claimable
 from app.models.user import User, UserRole
 from app.services.ticket_service import TicketService, as_utc, is_branch_open_now
 
@@ -83,6 +83,10 @@ class PublicQueueService:
             "branch_name": branch_name,
             "counter_name": ticket.counter_name,
             "created_at": ticket.created_at,
+            # Ticket papier sans propriétaire : le mobile qui le scanne propose
+            # « Ajouter à mon compte » (POST /tickets/claim).
+            "source": ticket.source or "app",
+            "claimable": is_paper_claimable(ticket),
             # Échéance de présentation si le ticket est appelé : un proche qui
             # suit un ticket scanné voit combien de temps il reste.
             "present_before": view.present_before,

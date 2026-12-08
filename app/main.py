@@ -31,6 +31,7 @@ from app.routers import (
     audit,
     auth,
     branches,
+    broadcasts,
     counters,
     employees,
     exports,
@@ -194,6 +195,7 @@ app.include_router(notifications.router,   prefix="/api/v1/notifications", tags=
 app.include_router(feedback.router,        prefix="/api/v1/feedback",      tags=["💬 Retours utilisateurs"])
 app.include_router(organizations.router,   prefix="/api/v1/organizations", tags=["🏢 Organizations"])
 app.include_router(branches.router,        prefix="/api/v1/organizations", tags=["🏦 Branches"])
+app.include_router(broadcasts.router,      prefix="/api/v1/organizations", tags=["📢 Messages d'agence"])
 app.include_router(services_router.router, prefix="/api/v1",               tags=["🛎 Services"])
 app.include_router(public.router,          prefix="/api/v1",               tags=["📺 Public"])
 app.include_router(analytics.router,       prefix="/api/v1/organizations", tags=["📊 Analytics"])

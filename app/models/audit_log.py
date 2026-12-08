@@ -52,6 +52,13 @@ class AuditAction:
     # Suppression / export de compte (Lot 1)
     ACCOUNT_DELETED = "account_deleted"
     ACCOUNT_EXPORTED = "account_exported"
+    # Message diffusé à la salle d'attente d'une agence : visible par tous les
+    # clients, donc tracé (qui a annoncé quoi, combien de temps).
+    BROADCAST_SENT = "broadcast_sent"
+    # Ticket papier : émission par le staff, puis rattachement par le client
+    # qui le scanne. Le rattachement change le propriétaire d'un ticket.
+    PAPER_TICKET_ISSUED = "paper_ticket_issued"
+    PAPER_TICKET_CLAIMED = "paper_ticket_claimed"
 
 
 class AuditLog(Base):

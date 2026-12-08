@@ -26,6 +26,7 @@ from app.models.ticket import Ticket
 from app.models.user import User, UserRole
 from app.schemas.ticket import (
     CallNextRequest,
+    ClaimTicketRequest,
     CloseTicketRequest,
     CreateTicketRequest,
     QueueListResponse,
@@ -75,6 +76,44 @@ async def create_ticket(
         body = CreateTicketRequest.model_validate({**body.model_dump(), "client_action_id": idempotency_key})
     service = TicketService(db)
     return await service.create_ticket(body, current_user.id, _get_org_id(current_user))
+
+
+@router.post("/paper", summary="Émettre un ticket papier (borne, accueil)")
+@limiter.limit("60/minute")
+async def issue_paper_ticket(
+    request: Request,
+    body: CreateTicketRequest,
+    current_user: User = Depends(get_current_agent),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Le staff imprime un ticket pour un client sans téléphone ou sans compte.
+
+    Même file, même numérotation que les tickets mobiles ; le ticket n'a pas de
+    propriétaire. La réponse contient `qr_token`, à imprimer en QR : le client
+    pourra rattacher le ticket à son compte en le scannant (`POST /tickets/claim`).
+    Rôle minimum AGENT, dans une agence où il est affecté.
+    """
+    return await TicketService(db).issue_paper_ticket(body, current_user)
+
+
+@router.post("/claim", summary="Rattacher un ticket papier à son compte")
+@limiter.limit("10/minute")
+async def claim_paper_ticket(
+    request: Request,
+    body: ClaimTicketRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Le client scanne le QR de son ticket papier : le ticket passe sur son compte
+    et se suit ensuite comme un ticket pris sur le mobile.
+
+    409 `TICKET_NOT_CLAIMABLE` (ticket mobile, déjà rattaché ou clos),
+    409 `TICKET_ALREADY_ACTIVE` (le client suit déjà un ticket), 404 `TICKET_NOT_FOUND`.
+    Rejouer la requête pour un ticket déjà rattaché au même compte le renvoie.
+    """
+    return await TicketService(db).claim_paper_ticket(body.qr_token, current_user)
 
 
 @router.get("/history", summary="Historique des tickets")

@@ -143,6 +143,10 @@ async def run_backfill(db: AsyncSession, *, dry_run: bool = True, batch_size: in
         try:
             for ticket in tickets:
                 report.examined += 1
+                if ticket.user_id is None:
+                    # Ticket papier non rattaché : aucun utilisateur à qui
+                    # imputer la création (ck_abuse_created_ticket l'exige).
+                    continue
                 if ticket.id in existing:
                     report.already_recorded += 1
                     continue

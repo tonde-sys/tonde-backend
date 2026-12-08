@@ -28,7 +28,7 @@ from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.access import ORG_WIDE_ROLES, ROLE_RANK, forbidden, get_staff_branch_ids
+from app.core.access import ORG_WIDE_ROLES, ROLE_RANK, assert_branch_access, forbidden, get_staff_branch_ids
 from app.core.config import settings
 from app.core.redis import (
     DEADLINE_ABSENT,
@@ -64,10 +64,13 @@ from app.services.qape_idempotency import payload_hash, CANONICALIZATION_VERSION
 from app.services.qape_engine import QapeDecisionEngine, Decision, DecisionCode
 from app.models.ticket import (
     ALLOWED_TRANSITIONS,
+    PAPER_CLAIMABLE_STATUSES,
     PRIORITY_SCORES,
     Ticket,
     TicketPriority,
+    TicketSource,
     TicketStatus,
+    is_paper_claimable,
 )
 from app.models.user import User, UserRole
 from app.schemas.ticket import (
@@ -78,6 +81,7 @@ from app.schemas.ticket import (
     TicketResponse,
 )
 from app.services.audit_service import AuditService
+from app.services.broadcast_service import current_broadcast
 from app.services.eta_service import EtaEstimator, ServiceQueueEstimate
 from app.services.outbox import OutboxService
 from app.websocket.events import EventType
@@ -493,10 +497,18 @@ class TicketService:
             raise
 
     async def _create_ticket(
-        self, data: CreateTicketRequest, user_id: str, org_id: str | None,
+        self, data: CreateTicketRequest, user_id: str | None, org_id: str | None,
         qape_operation: tuple[str, str, int, str] | None = None,
+        issued_by: User | None = None,
     ) -> TicketResponse:
-        """Logique de création (appelée sous verrou par create_ticket)."""
+        """
+        Logique de création (appelée sous verrou par create_ticket).
+
+        `user_id=None` + `issued_by` : ticket PAPIER émis par le staff pour un
+        client sans téléphone (voir `issue_paper_ticket`). Il n'a pas de
+        propriétaire, donc pas de contrôle « un seul ticket actif » — l'index
+        unique partiel ignore les NULL — jusqu'à ce qu'un client le rattache.
+        """
         # ── Idempotence : même action déjà traitée → on renvoie son résultat ──
         if data.client_action_id and qape_operation is None:
             replay = await self._find_by_client_action(user_id, data.client_action_id)
@@ -525,8 +537,10 @@ class TicketService:
                 detail={"code": "SERVICE_INACTIVE", "message": "Ce service n'est pas disponible"},
             )
 
-        # Règle DÉCISION 1 : 1 seul ticket actif par utilisateur sur toute la plateforme
-        existing = await self._get_active_ticket(user_id)
+        # Règle DÉCISION 1 : 1 seul ticket actif par utilisateur sur toute la plateforme.
+        # Un ticket papier n'a pas de propriétaire : `Ticket.user_id == None`
+        # deviendrait `IS NULL` et trouverait n'importe quel autre ticket papier.
+        existing = await self._get_active_ticket(user_id) if user_id is not None else None
         if existing:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -563,6 +577,7 @@ class TicketService:
             # plus être ordonnées par le hasard d'un UUID.
             queue_sequence=await self._next_queue_sequence(),
             user_id=user_id,
+            source=(TicketSource.PAPER if issued_by is not None else TicketSource.APP).value,
             org_id=ticket_org_id,
             agency_id=data.agency_id,
             service_id=data.service_id,
@@ -651,7 +666,7 @@ class TicketService:
             # arrêter, et c'est la base qui l'a arrêté, pas nous. On répond le
             # même 409 que le contrôle applicatif, avec le ticket gagnant, pour
             # que le client voie son vrai ticket au lieu d'une erreur serveur.
-            winner = await self._get_active_ticket(user_id)
+            winner = await self._get_active_ticket(user_id) if user_id is not None else None
             if winner is not None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -685,9 +700,10 @@ class TicketService:
             action=QueueLogAction.TICKET_CREATED,
             from_status=None,
             to_status=TicketStatus.WAITING,
-            actor_id=user_id,
-            actor_role=UserRole.CLIENT.value,
+            actor_id=issued_by.id if issued_by is not None else user_id,
+            actor_role=issued_by.role.value if issued_by is not None else UserRole.CLIENT.value,
             elapsed_seconds=0,
+            extra={"source": TicketSource.PAPER.value} if issued_by is not None else None,
         )
         await self.db.commit()
 
@@ -755,6 +771,133 @@ class TicketService:
         await self._fill_eta_metadata(response, ticket)
         return response
 
+    # ══ Tickets papier ═════════════════════════════════════════════════════════
+
+    async def issue_paper_ticket(self, data: CreateTicketRequest, actor: User) -> TicketResponse:
+        """
+        Émet un ticket PAPIER au nom de l'agence (borne ou accueil).
+
+        Pour le client sans smartphone, sans réseau ou sans compte : le staff
+        imprime un numéro avec son QR. Le ticket entre dans la MÊME file que
+        les tickets mobiles (même séquence, même ordre, mêmes statistiques),
+        sans propriétaire. Le client pourra le rattacher plus tard à son
+        compte en scannant le QR (`claim_paper_ticket`).
+
+        - Rôle minimum : AGENT, dans une agence où il est affecté.
+        - Pas de QAPE : la politique anti-abus compte par utilisateur, et il n'y
+          en a pas. Le quota journalier de l'agence s'applique, lui.
+        - Pas d'idempotence par `client_action_id` (elle est indexée par
+          utilisateur) : la borne réimprime le ticket renvoyé, elle ne rejoue pas.
+        """
+        branch = await self._get_agency_for_creation(data.agency_id, None)
+        await assert_branch_access(self.db, actor, branch.org_id, branch.id)
+        data = data.model_copy(update={"client_action_id": None})
+        response = await self._create_ticket(data, None, branch.org_id, issued_by=actor)
+        await AuditService(self.db).log(
+            org_id=branch.org_id, action=AuditAction.PAPER_TICKET_ISSUED,
+            actor_id=actor.id, actor_role=actor.role.value,
+            target_type="ticket", target_id=response.id,
+            extra={"number": response.number, "service_id": data.service_id},
+        )
+        return response
+
+    async def claim_paper_ticket(self, qr_token: str, user: User) -> TicketResponse:
+        """
+        Rattache un ticket papier au compte du client qui scanne son QR.
+
+        Le QR imprimé est le titre de propriété : celui qui tient le papier
+        peut le rattacher. Ensuite le ticket se suit comme un ticket mobile
+        (WebSocket, notifications, historique).
+
+        Règles :
+          - ticket papier, SANS propriétaire, de moins de QR_TICKET_TTL_HOURS ;
+          - encore en attente ou appelé — rattacher un ticket servi ou clos
+            n'apporte rien et fausserait l'historique ;
+          - le client n'a pas déjà un ticket actif (règle « un seul actif »,
+            garantie aussi par l'index unique en cas de course) ;
+          - le rattachement est atomique (`UPDATE … WHERE user_id IS NULL`) :
+            deux téléphones qui scannent le même papier, un seul gagne.
+
+        Raises:
+            404 TICKET_NOT_FOUND       QR inconnu ou expiré
+            409 TICKET_NOT_CLAIMABLE   ticket mobile, déjà rattaché, ou clos
+            409 TICKET_ALREADY_ACTIVE  le client a déjà un ticket actif
+        """
+        ticket = (await self.db.execute(
+            select(Ticket).where(Ticket.qr_token == qr_token)
+        )).scalar_one_or_none()
+        expiry = datetime.now(timezone.utc) - timedelta(hours=settings.QR_TICKET_TTL_HOURS)
+        if ticket is None or as_utc(ticket.created_at) < expiry:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "TICKET_NOT_FOUND", "message": "Ticket introuvable ou expiré"},
+            )
+        if ticket.user_id == user.id:
+            # Rejeu (double tap, réseau instable) : le client l'a déjà.
+            return await self._build_response(ticket)
+        if not is_paper_claimable(ticket):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "TICKET_NOT_CLAIMABLE",
+                    "message": "Ce ticket ne peut pas être ajouté à votre compte.",
+                },
+            )
+        existing = await self._get_active_ticket(user.id)
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "TICKET_ALREADY_ACTIVE",
+                    "message": (
+                        f"Vous avez déjà un ticket actif ({existing.number}). "
+                        "Terminez-le ou annulez-le avant d'ajouter ce ticket."
+                    ),
+                    "active_ticket_id": existing.id,
+                    "active_ticket_number": existing.number,
+                },
+            )
+        try:
+            result = await self.db.execute(
+                update(Ticket)
+                .where(
+                    Ticket.id == ticket.id,
+                    Ticket.user_id.is_(None),
+                    Ticket.status.in_(PAPER_CLAIMABLE_STATUSES),
+                )
+                .values(user_id=user.id)
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                await self.db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "TICKET_NOT_CLAIMABLE",
+                        "message": "Ce ticket vient d'être ajouté à un autre compte.",
+                    },
+                )
+            await AuditService(self.db).log(
+                org_id=ticket.org_id, action=AuditAction.PAPER_TICKET_CLAIMED,
+                actor_id=user.id, actor_role=user.role.value,
+                target_type="ticket", target_id=ticket.id,
+                extra={"number": ticket.number}, commit=False,
+            )
+            await self.db.commit()
+        except IntegrityError as exc:
+            # Course : le client a pris un ticket mobile entre le contrôle et l'UPDATE.
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "TICKET_ALREADY_ACTIVE",
+                    "message": "Vous avez déjà un ticket actif.",
+                },
+            ) from exc
+        await self.db.refresh(ticket)
+        logger.info(f"Ticket papier rattaché: {ticket.number} | user={user.id}")
+        return await self._build_response(ticket)
+
     # ══ Consultation ═══════════════════════════════════════════════════════════
 
     async def get_ticket(self, ticket_id: str, viewer: User) -> TicketResponse:
@@ -805,7 +948,12 @@ class TicketService:
             ticket = await self._get_ticket_for_staff(ticket_id, viewer)
             await self._assert_staff_in_branch(viewer, ticket)
 
-        return await self._build_response(ticket)
+        response = await self._build_response(ticket)
+        if viewer.role == UserRole.CLIENT:
+            # Le repli HTTP du mobile (WebSocket coupé) doit voir le même
+            # message d'agence que le snapshot de connexion.
+            response.agency_message = await current_broadcast(ticket.agency_id)
+        return response
 
     async def get_active_ticket(self, user_id: str) -> TicketResponse | None:
         """
@@ -832,7 +980,9 @@ class TicketService:
         ticket = await self._get_active_ticket(user_id)
         if ticket is None:
             return None
-        return await self._build_response(ticket)
+        response = await self._build_response(ticket)
+        response.agency_message = await current_broadcast(ticket.agency_id)
+        return response
 
     async def get_ws_snapshot(self, ticket_id: str, user_id: str) -> dict | None:
         """
@@ -879,6 +1029,9 @@ class TicketService:
             "missed_count": response.missed_count,
             "recovery_allowed": response.recovery_allowed,
             "missed_limit": response.missed_limit,
+            # Message de l'agence en cours : un mobile qui se connecte après
+            # l'annonce doit la voir, pas seulement ceux qui étaient en ligne.
+            "agency_message": await current_broadcast(ticket.agency_id),
         }
 
     async def get_history(
@@ -3217,6 +3370,7 @@ class TicketService:
                 if ticket.status == TicketStatus.ABSENT else None
             ),
             missed_limit=settings.MAX_MISSED_COUNT,
+            source=ticket.source or TicketSource.APP.value,
             queue_sequence=ticket.queue_sequence,
             present_before=TicketService.presentation_deadline(ticket),
         )

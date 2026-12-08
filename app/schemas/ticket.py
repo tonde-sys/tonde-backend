@@ -6,10 +6,15 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 VALID_PRIORITIES = {"standard", "priority", "vip", "emergency"}
 _CLIENT_ACTION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{8,64}$")
+
+
+class ClaimTicketRequest(BaseModel):
+    """Rattachement d'un ticket papier : le contenu de son QR."""
+    qr_token: str = Field(..., min_length=8, max_length=100)
 
 
 class CreateTicketRequest(BaseModel):
@@ -104,6 +109,15 @@ class TicketResponse(BaseModel):
     # ABSENT seulement (`recovery_allowed`) ; le mobile n'en déduit rien.
     recovery_allowed: Optional[bool] = None
     missed_limit: int = 0
+
+    # Message de l'agence à la salle d'attente, s'il y en a un en cours
+    # ({id, message, level, sent_at, expires_at}). Renseigné sur la lecture
+    # d'un ticket par son propriétaire (GET /tickets/{id}, /tickets/active).
+    agency_message: Optional[dict] = None
+
+    # Origine : « app » (pris sur le mobile) ou « paper » (imprimé par
+    # l'agence). Un ticket papier rattaché à un compte reste « paper ».
+    source: str = "app"
 
     # ── Échéance de présentation (ticket APPELÉ) ──────────────
     # `dernière annonce + ABSENT_TIMEOUT_SECONDS` : passé cette heure, le
