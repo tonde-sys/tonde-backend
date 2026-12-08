@@ -99,6 +99,13 @@ class TicketResponse(BaseModel):
     recovery_expires_at: Optional[datetime] = None
     missed_count: int = 0
 
+    # ── Échéance de présentation (ticket APPELÉ) ──────────────
+    # `dernière annonce + ABSENT_TIMEOUT_SECONDS` : passé cette heure, le
+    # ticket bascule ABSENT. Le mobile en tire son compte à rebours d'appel,
+    # y compris après un redémarrage où `your_turn` n'est pas rejoué. Valeur
+    # serveur, affichée telle quelle ; None hors de l'état CALLED.
+    present_before: Optional[datetime] = None
+
     # ── File dégradée (spécification §7.2) ───────────────────
     # Vrai quand le ticket existe en base mais n'a pas pu être inséré dans la
     # file Redis : `position` vaut alors 0 (« hors file ») et le scheduler le

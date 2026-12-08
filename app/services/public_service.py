@@ -83,6 +83,9 @@ class PublicQueueService:
             "branch_name": branch_name,
             "counter_name": ticket.counter_name,
             "created_at": ticket.created_at,
+            # Échéance de présentation si le ticket est appelé : un proche qui
+            # suit un ticket scanné voit combien de temps il reste.
+            "present_before": view.present_before,
         }
 
         if self._is_staff_of(viewer, ticket.org_id):

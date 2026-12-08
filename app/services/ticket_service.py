@@ -140,6 +140,11 @@ def as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
+def _iso(value: datetime | None) -> str | None:
+    """Date ISO 8601 explicitement en UTC (avec décalage), ou None."""
+    return as_utc(value).isoformat() if value is not None else None
+
+
 def to_epoch_ms(value: datetime) -> int:
     """Convertit une date en millisecondes depuis l'epoch (base du score Redis)."""
     return int(as_utc(value).timestamp() * 1000)
@@ -857,6 +862,16 @@ class TicketService:
             "eta_version": response.eta_version,
             "current_called_number": await self._current_called_number(ticket.service_id, ticket.org_id) or "",
             "counter_name": ticket.counter_name,
+            # Échéance de présentation (CALLED seulement) et horodatages du
+            # cycle de vie : le snapshot est envoyé à chaque (re)connexion, et
+            # c'est le seul message qu'un mobile redémarré reçoit. Sans eux, il
+            # perdait le compte à rebours d'appel et ne pouvait pas résumer
+            # l'attente après le passage.
+            "present_before": _iso(response.present_before),
+            "created_at": _iso(response.created_at),
+            "called_at": _iso(response.called_at),
+            "served_at": _iso(response.served_at),
+            "done_at": _iso(response.done_at),
         }
 
     async def get_history(
@@ -1682,6 +1697,12 @@ class TicketService:
             "ticket_id": ticket.id,
             "ticket_number": ticket.number,
             "agency_id": ticket.agency_id,
+            # Bilan affiché par le mobile (« 23 min d'attente, 6 min au
+            # guichet ») sans requête supplémentaire après la clôture.
+            "created_at": _iso(ticket.created_at),
+            "called_at": _iso(ticket.called_at),
+            "served_at": _iso(ticket.served_at),
+            "done_at": _iso(ticket.done_at),
         })
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, ticket.service_id)
         return {"success": True, "ticket_id": ticket.id}
@@ -2487,15 +2508,22 @@ class TicketService:
             Nombre de tickets dont l'échéance a été reprogrammée.
         """
         result = await self.db.execute(
-            select(Ticket.id, Ticket.org_id, Ticket.called_at).where(
+            select(Ticket).where(
                 Ticket.status == TicketStatus.CALLED, Ticket.called_at.isnot(None)
             )
         )
         count = 0
-        for tid, org_id, called_at in result.all():
-            base = as_utc(called_at).timestamp()
-            await set_deadline(DEADLINE_WARNING, org_id, tid, base + settings.ABSENT_WARNING_SECONDS)
-            await set_deadline(DEADLINE_ABSENT, org_id, tid, base + settings.ABSENT_TIMEOUT_SECONDS)
+        for ticket in result.scalars().all():
+            # Même ancre que l'échéance exposée au mobile : la DERNIÈRE annonce
+            # (relance comprise), pas le premier appel. Reprogrammer depuis
+            # `called_at` raccourcissait le délai d'un client relancé.
+            deadline = self.presentation_deadline(ticket)
+            if deadline is None:
+                continue
+            absent_ts = deadline.timestamp()
+            base = absent_ts - settings.ABSENT_TIMEOUT_SECONDS
+            await set_deadline(DEADLINE_WARNING, ticket.org_id, ticket.id, base + settings.ABSENT_WARNING_SECONDS)
+            await set_deadline(DEADLINE_ABSENT, ticket.org_id, ticket.id, absent_ts)
             count += 1
         return count
 
@@ -3172,7 +3200,35 @@ class TicketService:
             recovery_expires_at=ticket.recovery_expires_at,
             missed_count=ticket.missed_count or 0,
             queue_sequence=ticket.queue_sequence,
+            present_before=TicketService.presentation_deadline(ticket),
         )
+
+    @staticmethod
+    def presentation_deadline(ticket: Ticket) -> datetime | None:
+        """
+        Heure limite de présentation au guichet d'un ticket APPELÉ.
+
+        Le compte à rebours repart à chaque annonce : à l'appel (`called_at`)
+        puis à chaque relance. La dernière annonce se lit dans
+        `grace_expires_at`, que l'appel ET la relance posent à
+        `annonce + GRACE_PERIOD_SECONDS` — c'est donc la même ancre que
+        `_schedule_absent_deadlines`, sans dépendre de Redis.
+
+        Exposée pour que le mobile affiche le compte à rebours même après un
+        redémarrage (le message `your_turn`, lui, n'est pas rejoué). None hors
+        de l'état CALLED : il n'y a alors aucune échéance à tenir.
+        """
+        if ticket.status != TicketStatus.CALLED:
+            return None
+        if ticket.grace_expires_at is not None:
+            anchor = as_utc(ticket.grace_expires_at) - timedelta(
+                seconds=settings.GRACE_PERIOD_SECONDS
+            )
+        elif ticket.called_at is not None:
+            anchor = as_utc(ticket.called_at)
+        else:
+            return None
+        return anchor + timedelta(seconds=settings.ABSENT_TIMEOUT_SECONDS)
 
     async def _current_called_number(self, service_id: str, org_id: str | None = None) -> str | None:
         """Dernier numéro appelé dans un service (affiché dans la salle d'attente)."""
