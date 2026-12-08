@@ -98,6 +98,12 @@ class TicketResponse(BaseModel):
     grace_expires_at: Optional[datetime] = None
     recovery_expires_at: Optional[datetime] = None
     missed_count: int = 0
+    # Le client doit savoir AVANT d'agir s'il peut encore revenir en file :
+    # au-delà de `missed_limit` absences, le retour est refusé (409) et il
+    # doit reprendre un ticket. Valeurs serveur, renseignées pour un ticket
+    # ABSENT seulement (`recovery_allowed`) ; le mobile n'en déduit rien.
+    recovery_allowed: Optional[bool] = None
+    missed_limit: int = 0
 
     # ── Échéance de présentation (ticket APPELÉ) ──────────────
     # `dernière annonce + ABSENT_TIMEOUT_SECONDS` : passé cette heure, le

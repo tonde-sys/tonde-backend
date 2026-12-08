@@ -44,6 +44,10 @@ PERSONAL_EVENTS = {
     EventType.TICKET_TRANSFERRED.value,
     EventType.ABSENT_WARNING.value,
     EventType.PRIORITY_UPDATED.value,
+    # Ticket annulé par le système (fenêtre de reprise écoulée, agence
+    # fermée…). Publié avec `ticket_id` mais jamais routé : le mobile ne
+    # l'apprenait qu'au prochain rafraîchissement, sans la raison.
+    EventType.TICKET_EXPIRED.value,
 }
 
 # Événements diffusés à toute la salle d'une branch (champ 'agency_id' obligatoire)

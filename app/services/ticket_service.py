@@ -872,6 +872,13 @@ class TicketService:
             "called_at": _iso(response.called_at),
             "served_at": _iso(response.served_at),
             "done_at": _iso(response.done_at),
+            # Absence : fenêtre et droit de reprise, pour qu'un mobile
+            # reconnecté pendant l'absence affiche le même écran que celui qui
+            # a reçu `ticket_absent` en direct.
+            "recovery_expires_at": _iso(response.recovery_expires_at),
+            "missed_count": response.missed_count,
+            "recovery_allowed": response.recovery_allowed,
+            "missed_limit": response.missed_limit,
         }
 
     async def get_history(
@@ -931,6 +938,11 @@ class TicketService:
             items.append(self._to_response(
                 t, position=position, total=queue_total, eta=eta
             ))
+
+        # Noms lisibles en UNE requête pour toute la page : sans eux, le
+        # mobile ne peut afficher que « B-012, terminé » — ni l'agence ni le
+        # service. Un appel par ticket ferait du N+1 ; on regroupe par service.
+        await self._fill_context_names_bulk(items)
 
         return TicketHistoryResponse(
             items=items,
@@ -3041,6 +3053,7 @@ class TicketService:
             # plafond, revenir est refusé et il devra prendre un nouveau ticket.
             "missed_count": missed_count,
             "recovery_allowed": missed_count < settings.MAX_MISSED_COUNT,
+            "missed_limit": settings.MAX_MISSED_COUNT,
             "recovery_expires_at": recovery_expires_at.isoformat(),
         })
 
@@ -3199,6 +3212,11 @@ class TicketService:
             grace_expires_at=ticket.grace_expires_at,
             recovery_expires_at=ticket.recovery_expires_at,
             missed_count=ticket.missed_count or 0,
+            recovery_allowed=(
+                (ticket.missed_count or 0) < settings.MAX_MISSED_COUNT
+                if ticket.status == TicketStatus.ABSENT else None
+            ),
+            missed_limit=settings.MAX_MISSED_COUNT,
             queue_sequence=ticket.queue_sequence,
             present_before=TicketService.presentation_deadline(ticket),
         )
@@ -3334,6 +3352,47 @@ class TicketService:
         response.agency_name = branch_name
         response.organization_id = org_id
         response.organization_name = org_name
+
+    async def _fill_context_names_bulk(self, responses: list[TicketResponse]) -> None:
+        """
+        Variante de `_fill_context_names` pour une page de tickets.
+
+        Une seule requête (LEFT JOIN, mêmes raisons que la version unitaire)
+        filtrée sur l'ensemble des services de la page. Tous les tickets d'une
+        page appartiennent au même client, donc à des services qu'il a
+        réellement fréquentés : aucun nom d'un autre tenant ne peut fuiter.
+        N'échoue jamais — un nom manquant dégrade seulement l'affichage.
+        """
+        service_ids = {r.service_id for r in responses if r.service_id}
+        if not service_ids:
+            return
+        try:
+            rows = (await self.db.execute(
+                select(
+                    Service.id,
+                    Service.name,
+                    Branch.name,
+                    Organization.id,
+                    Organization.name,
+                )
+                .select_from(Service)
+                .outerjoin(Branch, Branch.id == Service.branch_id)
+                .outerjoin(Organization, Organization.id == Branch.org_id)
+                .where(Service.id.in_(service_ids))
+            )).all()
+        except Exception as exc:  # noqa: BLE001 — l'affichage ne casse pas la lecture
+            logger.warning(f"Noms d'affichage de l'historique indisponibles : {exc}")
+            return
+        names = {row[0]: row[1:] for row in rows}
+        for response in responses:
+            found = names.get(response.service_id)
+            if found is None:
+                continue
+            service_name, branch_name, org_id, org_name = found
+            response.service_name = service_name
+            response.agency_name = branch_name
+            response.organization_id = org_id
+            response.organization_name = org_name
 
     async def _fill_client_identity(self, response: TicketResponse, user_id: str) -> None:
         """
