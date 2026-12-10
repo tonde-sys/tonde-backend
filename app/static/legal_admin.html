@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>TONDE — Éditeur des pages légales</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='18' font-weight='700' fill='white' text-anchor='middle'%3ET%3C/text%3E%3C/svg%3E">
 <style>
   :root {
     --blue: #2563eb;
@@ -201,7 +202,7 @@
   }
   .link-button:hover { color: #fff; }
 
-  .workspace { padding: 30px 38px 48px; max-width: 1180px; width: 100%; margin: 0 auto; }
+  .workspace { padding: 30px 38px 96px; max-width: 1180px; width: 100%; margin: 0 auto; }
   .workspace-head {
     display: flex;
     align-items: flex-start;
@@ -332,6 +333,15 @@
     gap: 10px;
     margin-top: 16px;
     flex-wrap: wrap;
+    /* Les pages longues poussent la barre hors de l'écran : on la garde
+       accessible pendant le défilement. Fond opaque pour que la ligne de
+       statut ne transparaisse pas derrière les boutons. */
+    position: sticky;
+    bottom: 0;
+    padding: 12px 0;
+    background: var(--bg);
+    border-top: 1px solid var(--line);
+    z-index: 5;
   }
   .actions .spacer { flex: 1; }
 
@@ -794,8 +804,13 @@
   }
 
   function updateStatus() {
-    if (!state.current) { statusText.textContent = "—"; return; }
+    if (!state.current) {
+      statusText.textContent = "—";
+      pageSubtitle.textContent = "Choisissez une page dans la liste.";
+      return;
+    }
     const page = state.current;
+    pageSubtitle.textContent = "Adresse publique : /legal/" + page.slug;
     const bits = [];
     if (!page.is_custom) bits.push("Texte par défaut (jamais modifié)");
     else if (page.is_published) bits.push("Version publiée");
