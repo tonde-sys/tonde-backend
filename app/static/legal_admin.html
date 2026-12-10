@@ -1,0 +1,1067 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>TONDE — Éditeur des pages légales</title>
+<style>
+  :root {
+    --blue: #2563eb;
+    --blue-dark: #1d4ed8;
+    --blue-soft: #eff6ff;
+    --ink: #0f172a;
+    --text: #1e293b;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --danger: #dc2626;
+    --danger-soft: #fef2f2;
+    --ok: #059669;
+    --warn: #d97706;
+    --radius: 12px;
+    --shadow: 0 18px 50px rgba(15, 23, 42, .10);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    line-height: 1.55;
+  }
+  button, input, textarea { font: inherit; }
+  button { cursor: pointer; }
+  a { color: var(--blue); }
+
+  /* ── Connexion ─────────────────────────────────────────── */
+  .login-shell {
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background:
+      radial-gradient(900px 500px at 10% 10%, rgba(37, 99, 235, .16), transparent 60%),
+      radial-gradient(700px 500px at 90% 90%, rgba(37, 99, 235, .10), transparent 60%),
+      #f8fafc;
+  }
+  .login-card {
+    width: min(430px, 100%);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    box-shadow: var(--shadow);
+    padding: 34px;
+  }
+  .brand-mark {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+  }
+  .brand-badge {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: var(--blue);
+    color: #fff;
+    font-weight: 800;
+    letter-spacing: .06em;
+  }
+  .brand-name {
+    font-weight: 800;
+    letter-spacing: .22em;
+    font-size: 18px;
+    color: var(--ink);
+  }
+  .login-card h1 { font-size: 24px; margin: 18px 0 6px; }
+  .login-card p.lead { margin: 0 0 24px; color: var(--muted); font-size: 14px; }
+  .field { display: block; margin-bottom: 16px; }
+  .field span { display: block; font-size: 13px; font-weight: 650; margin-bottom: 6px; }
+  .field input {
+    width: 100%;
+    height: 46px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+    color: var(--ink);
+    outline: none;
+  }
+  .field input:focus {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, .15);
+  }
+  .btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--text);
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-weight: 650;
+    transition: .15s ease;
+  }
+  .btn:hover { border-color: #cbd5e1; background: #f8fafc; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.primary {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+  }
+  .btn.primary:hover { background: var(--blue-dark); border-color: var(--blue-dark); }
+  .btn.danger { color: var(--danger); border-color: #fecaca; background: #fff; }
+  .btn.danger:hover { background: var(--danger-soft); }
+  .btn.block { width: 100%; }
+  .alert {
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 14px;
+    margin: 0 0 16px;
+    background: var(--danger-soft);
+    border: 1px solid #fecaca;
+    color: #991b1b;
+    white-space: pre-wrap;
+  }
+
+  /* ── Application ───────────────────────────────────────── */
+  .app-shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); min-height: 100vh; }
+  .sidebar {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 24px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+  .sidebar .brand-name { color: #f8fafc; }
+  .sidebar .brand-badge { background: #fff; color: var(--blue); }
+  .sidebar-label {
+    font-size: 11px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: #94a3b8;
+    margin: 0 8px 8px;
+  }
+  .page-list { display: flex; flex-direction: column; gap: 6px; }
+  .page-item {
+    width: 100%;
+    text-align: left;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #cbd5e1;
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .page-item:hover { background: rgba(255, 255, 255, .07); color: #fff; }
+  .page-item.active { background: rgba(37, 99, 235, .22); border-color: rgba(147, 197, 253, .35); color: #fff; }
+  .page-item .name { font-weight: 650; font-size: 14px; }
+  .pill {
+    display: inline-block;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .03em;
+    white-space: nowrap;
+  }
+  .pill.ok { background: rgba(5, 150, 105, .18); color: #6ee7b7; }
+  .pill.warn { background: rgba(217, 119, 6, .18); color: #fcd34d; }
+  .pill.muted { background: rgba(148, 163, 184, .18); color: #cbd5e1; }
+  .sidebar-foot {
+    margin-top: auto;
+    border-top: 1px solid rgba(148, 163, 184, .25);
+    padding-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 12px;
+    color: #94a3b8;
+    overflow-wrap: anywhere;
+  }
+  .link-button {
+    border: 0;
+    background: transparent;
+    color: #cbd5e1;
+    padding: 0;
+    text-align: left;
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .link-button:hover { color: #fff; }
+
+  .workspace { padding: 30px 38px 48px; max-width: 1180px; width: 100%; margin: 0 auto; }
+  .workspace-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 18px;
+  }
+  .workspace-head h1 { font-size: 25px; margin: 0 0 4px; color: var(--ink); }
+  .workspace-head p { margin: 0; color: var(--muted); font-size: 13px; }
+  .head-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .head-actions a.btn { text-decoration: none; display: inline-flex; align-items: center; }
+
+  .editor-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 8px 30px rgba(15, 23, 42, .05);
+    overflow: hidden;
+  }
+  .title-row { padding: 20px 20px 0; }
+  .title-row label { display: block; font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .06em; }
+  .title-row input {
+    width: 100%;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 11px 13px;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--ink);
+    outline: none;
+  }
+  .title-row input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, .12); }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    background: #f8fafc;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .toolbar button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: #334155;
+    border-radius: 7px;
+    min-width: 34px;
+    height: 32px;
+    padding: 0 9px;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .toolbar button:hover { background: #fff; border-color: var(--line); }
+  .toolbar button.active { background: var(--blue-soft); border-color: #bfdbfe; color: var(--blue-dark); }
+  .toolbar .sep { width: 1px; height: 22px; background: var(--line); margin: 0 5px; }
+  .toolbar .grow { flex: 1; }
+
+  .editor {
+    min-height: 430px;
+    max-height: 62vh;
+    overflow: auto;
+    padding: 24px 28px;
+    outline: none;
+    font-size: 15px;
+    color: var(--text);
+    background: #fff;
+  }
+  .editor:focus { box-shadow: inset 0 0 0 2px rgba(37, 99, 235, .12); }
+  .editor h2 { font-size: 20px; margin: 26px 0 8px; color: var(--ink); }
+  .editor h3 { font-size: 16px; margin: 20px 0 6px; color: var(--ink); }
+  .editor p { margin: 10px 0; }
+  .editor ul, .editor ol { padding-left: 24px; }
+  .editor table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  .editor th, .editor td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; vertical-align: top; }
+  .editor th { background: var(--blue-soft); }
+  .editor blockquote { margin: 16px 0; padding: 10px 16px; border-left: 4px solid var(--blue); background: #f8fafc; }
+  .editor code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+  .editor a { color: var(--blue); }
+
+  .source {
+    width: 100%;
+    min-height: 430px;
+    max-height: 62vh;
+    border: 0;
+    border-top: 1px solid var(--line);
+    padding: 20px 24px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    resize: vertical;
+    outline: none;
+    background: #0f172a;
+    color: #e2e8f0;
+  }
+  .editor-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 20px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+    background: #f8fafc;
+  }
+  .notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    color: #92400e;
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 16px;
+    font-size: 13px;
+  }
+  .notice-actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .notice .btn { padding: 6px 10px; font-size: 12px; }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+  }
+  .actions .spacer { flex: 1; }
+
+  /* ── Aperçu ────────────────────────────────────────────── */
+  .modal {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, .55);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    z-index: 50;
+  }
+  .modal-card {
+    width: min(920px, 100%);
+    height: min(86vh, 900px);
+    background: #fff;
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--line);
+    background: #f8fafc;
+  }
+  .modal-head strong { font-size: 14px; }
+  .modal iframe { border: 0; width: 100%; flex: 1; background: #fff; }
+
+  /* ── Toast ─────────────────────────────────────────────── */
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    max-width: min(420px, calc(100vw - 44px));
+    background: #0f172a;
+    color: #f8fafc;
+    border-radius: 10px;
+    padding: 12px 16px;
+    box-shadow: var(--shadow);
+    font-size: 13px;
+    z-index: 80;
+  }
+  .toast.error { background: #7f1d1d; }
+  .toast.success { background: #065f46; }
+
+  @media (max-width: 900px) {
+    .app-shell { grid-template-columns: 1fr; }
+    .sidebar { position: static; height: auto; padding: 18px; }
+    .page-list { flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
+    .page-item { min-width: 180px; }
+    .sidebar-foot { flex-direction: row; justify-content: space-between; align-items: center; }
+    .workspace { padding: 22px 18px 40px; }
+    .workspace-head { flex-direction: column; }
+    .head-actions { justify-content: flex-start; }
+    .editor, .source { max-height: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ── Connexion ─────────────────────────────────────────── -->
+<div id="loginView" class="login-shell">
+  <form id="loginForm" class="login-card" autocomplete="on">
+    <div class="brand-mark">
+      <div class="brand-badge">T</div>
+      <div class="brand-name">TONDE</div>
+    </div>
+    <h1>Pages légales</h1>
+    <p class="lead">Connectez-vous avec un compte <strong>super administrateur</strong> TONDE pour modifier et publier les pages visibles par les utilisateurs.</p>
+    <div id="loginError" class="alert" hidden></div>
+    <label class="field">
+      <span>Adresse e-mail</span>
+      <input id="emailInput" type="email" autocomplete="username" required placeholder="vous@tonde.app">
+    </label>
+    <label class="field">
+      <span>Mot de passe</span>
+      <input id="passwordInput" type="password" autocomplete="current-password" required placeholder="••••••••">
+    </label>
+    <button id="loginButton" class="btn primary block" type="submit">Se connecter</button>
+    <p style="margin:16px 0 0;color:#94a3b8;font-size:12px;text-align:center">Accès réservé · toute modification est journalisée</p>
+  </form>
+</div>
+
+<!-- ── Éditeur ───────────────────────────────────────────── -->
+<div id="appView" class="app-shell" hidden>
+  <aside class="sidebar">
+    <div class="brand-mark">
+      <div class="brand-badge">T</div>
+      <div class="brand-name">TONDE</div>
+    </div>
+    <div>
+      <p class="sidebar-label">Pages légales</p>
+      <div id="pageList" class="page-list"></div>
+    </div>
+    <div class="sidebar-foot">
+      <span id="userLabel"></span>
+      <button id="logoutBtn" class="link-button" type="button">Se déconnecter</button>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <header class="workspace-head">
+      <div>
+        <h1 id="pageHeading">Pages légales</h1>
+        <p id="pageSubtitle">Choisissez une page dans la liste.</p>
+      </div>
+      <div class="head-actions">
+        <a id="viewPublic" class="btn" href="/legal" target="_blank" rel="noopener">Voir la page publiée</a>
+        <button id="previewBtn" class="btn" type="button">Aperçu</button>
+      </div>
+    </header>
+
+    <div id="localNotice" class="notice" hidden>
+      <span>Un brouillon local plus récent existe pour cette page.</span>
+      <div class="notice-actions">
+        <button id="restoreLocalBtn" class="btn" type="button">Restaurer</button>
+        <button id="dismissLocalBtn" class="btn" type="button">Ignorer</button>
+      </div>
+    </div>
+
+    <section class="editor-card">
+      <div class="title-row">
+        <label for="titleInput">Titre de la page</label>
+        <input id="titleInput" type="text" maxlength="200" placeholder="Titre affiché dans l'onglet du navigateur">
+      </div>
+
+      <div class="toolbar" role="toolbar" aria-label="Mise en forme">
+        <button type="button" data-block="h2" title="Titre de section">H2</button>
+        <button type="button" data-block="h3" title="Sous-titre">H3</button>
+        <button type="button" data-block="p" title="Paragraphe">¶</button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="bold" title="Gras"><strong>B</strong></button>
+        <button type="button" data-cmd="italic" title="Italique"><em>I</em></button>
+        <button type="button" data-cmd="underline" title="Souligné"><u>U</u></button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="insertUnorderedList" title="Liste à puces">• Liste</button>
+        <button type="button" data-cmd="insertOrderedList" title="Liste numérotée">1. Liste</button>
+        <button type="button" id="linkBtn" title="Insérer un lien">Lien</button>
+        <button type="button" id="tableBtn" title="Insérer un tableau">Tableau</button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="undo" title="Annuler">↶</button>
+        <button type="button" data-cmd="redo" title="Rétablir">↷</button>
+        <span class="grow"></span>
+        <button type="button" id="sourceBtn" title="Voir ou modifier le HTML">HTML</button>
+      </div>
+
+      <div id="editor" class="editor" contenteditable="true" spellcheck="true"></div>
+      <textarea id="source" class="source" spellcheck="false" hidden></textarea>
+
+      <div class="editor-meta">
+        <span id="statusText">—</span>
+        <span id="wordCount"></span>
+      </div>
+    </section>
+
+    <footer class="actions">
+      <button id="resetBtn" class="btn danger" type="button">Rétablir le texte par défaut</button>
+      <span class="spacer"></span>
+      <button id="saveBtn" class="btn" type="button">Enregistrer le brouillon</button>
+      <button id="publishBtn" class="btn primary" type="button">Publier cette page</button>
+    </footer>
+  </main>
+</div>
+
+<!-- ── Aperçu ────────────────────────────────────────────── -->
+<div id="previewModal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <strong>Aperçu — contenu non publié</strong>
+      <button id="closePreviewBtn" class="btn" type="button">Fermer</button>
+    </div>
+    <iframe id="previewFrame" title="Aperçu de la page légale"></iframe>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const API = "/api/v1";
+  const TOKEN_KEY = "tonde_legal_token";
+  const REFRESH_KEY = "tonde_legal_refresh";
+  const USER_KEY = "tonde_legal_user";
+  const LOCAL_PREFIX = "tonde_legal_draft_";
+
+  const state = {
+    token: sessionStorage.getItem(TOKEN_KEY) || "",
+    refresh: sessionStorage.getItem(REFRESH_KEY) || "",
+    user: null,
+    pages: [],
+    current: null,
+    revision: 0,
+    dirty: false,
+    sourceMode: false,
+    pendingLocal: null,
+    busy: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const loginView = $("loginView");
+  const appView = $("appView");
+  const loginForm = $("loginForm");
+  const loginError = $("loginError");
+  const loginButton = $("loginButton");
+  const pageList = $("pageList");
+  const pageHeading = $("pageHeading");
+  const pageSubtitle = $("pageSubtitle");
+  const titleInput = $("titleInput");
+  const editor = $("editor");
+  const source = $("source");
+  const statusText = $("statusText");
+  const wordCount = $("wordCount");
+  const localNotice = $("localNotice");
+  const toastEl = $("toast");
+  const previewModal = $("previewModal");
+  const previewFrame = $("previewFrame");
+
+  let toastTimer = null;
+  let localTimer = null;
+
+  function showToast(message, kind = "") {
+    toastEl.textContent = message;
+    toastEl.className = "toast" + (kind ? " " + kind : "");
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 3800);
+  }
+
+  function errorMessage(data, status) {
+    const detail = data && data.detail;
+    if (Array.isArray(detail)) {
+      return detail.map((item) => item.msg || String(item)).join(" · ");
+    }
+    if (detail && typeof detail === "object") {
+      return detail.message || detail.code || `Erreur ${status}`;
+    }
+    if (typeof detail === "string") return detail;
+    return (data && data.message) || `Erreur ${status}`;
+  }
+
+  async function refreshSession() {
+    if (!state.refresh) throw new Error("Session expirée.");
+    const res = await fetch(API + "/auth/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: state.refresh }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errorMessage(data, res.status));
+    state.token = data.access_token;
+    state.refresh = data.refresh_token || state.refresh;
+    sessionStorage.setItem(TOKEN_KEY, state.token);
+    sessionStorage.setItem(REFRESH_KEY, state.refresh);
+  }
+
+  async function api(path, options = {}, retried = false) {
+    const headers = Object.assign({}, options.headers || {});
+    if (options.body) headers["Content-Type"] = "application/json";
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+
+    const res = await fetch(API + path, Object.assign({}, options, { headers }));
+    if (res.status === 401 && !retried) {
+      try {
+        await refreshSession();
+        return api(path, options, true);
+      } catch (_) {
+        clearSession();
+        showLogin("Votre session a expiré. Reconnectez-vous.");
+        throw new Error("Session expirée.");
+      }
+    }
+
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
+    if (!res.ok) {
+      const error = new Error(errorMessage(data, res.status));
+      error.status = res.status;
+      error.data = data;
+      throw error;
+    }
+    return data;
+  }
+
+  function clearSession() {
+    state.token = "";
+    state.refresh = "";
+    state.user = null;
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(REFRESH_KEY);
+    sessionStorage.removeItem(USER_KEY);
+  }
+
+  function showLogin(message) {
+    appView.hidden = true;
+    loginView.hidden = false;
+    loginError.hidden = !message;
+    loginError.textContent = message || "";
+    loginButton.disabled = false;
+    loginButton.textContent = "Se connecter";
+  }
+
+  function showApp() {
+    loginView.hidden = true;
+    appView.hidden = false;
+    $("userLabel").textContent = state.user
+      ? (state.user.name || state.user.email || "Super administrateur")
+      : "Super administrateur";
+  }
+
+  // ── Connexion ────────────────────────────────────────────
+  loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    loginError.hidden = true;
+    loginButton.disabled = true;
+    loginButton.textContent = "Connexion…";
+    try {
+      const res = await fetch(API + "/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: $("emailInput").value.trim(),
+          password: $("passwordInput").value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(errorMessage(data, res.status));
+      if (!data.user || data.user.role !== "super_admin") {
+        throw new Error("Ce compte n'a pas le rôle super_admin. Utilisez un compte de l'équipe TONDE.");
+      }
+      state.token = data.access_token;
+      state.refresh = data.refresh_token || "";
+      state.user = data.user;
+      sessionStorage.setItem(TOKEN_KEY, state.token);
+      sessionStorage.setItem(REFRESH_KEY, state.refresh);
+      sessionStorage.setItem(USER_KEY, JSON.stringify(state.user));
+      $("passwordInput").value = "";
+      showApp();
+      await loadPages();
+    } catch (error) {
+      loginError.hidden = false;
+      loginError.textContent = error.message || "Connexion impossible.";
+    } finally {
+      loginButton.disabled = false;
+      loginButton.textContent = "Se connecter";
+    }
+  });
+
+  $("logoutBtn").addEventListener("click", () => {
+    clearSession();
+    state.current = null;
+    state.pages = [];
+    pageList.innerHTML = "";
+    showLogin("");
+  });
+
+  // ── Liste des pages ──────────────────────────────────────
+  function statusOf(page) {
+    if (!page.is_custom) return { label: "Par défaut", cls: "muted" };
+    if (page.is_published) return { label: "Publié", cls: "ok" };
+    return { label: "Brouillon", cls: "warn" };
+  }
+
+  function renderPageList() {
+    pageList.innerHTML = "";
+    state.pages.forEach((page) => {
+      const status = statusOf(page);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "page-item" + (state.current && state.current.slug === page.slug ? " active" : "");
+      button.dataset.slug = page.slug;
+
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = page.title;
+
+      const pill = document.createElement("span");
+      pill.className = "pill " + status.cls;
+      pill.textContent = status.label;
+
+      button.appendChild(name);
+      button.appendChild(pill);
+      button.addEventListener("click", () => selectPage(page.slug));
+      pageList.appendChild(button);
+    });
+  }
+
+  async function loadPages() {
+    state.pages = await api("/legal/admin/pages");
+    renderPageList();
+    const slug = state.current ? state.current.slug : (state.pages[0] && state.pages[0].slug);
+    if (slug) await selectPage(slug, true);
+  }
+
+  function localKey(slug) { return LOCAL_PREFIX + slug; }
+
+  function hideLocalNotice() {
+    state.pendingLocal = null;
+    localNotice.hidden = true;
+  }
+
+  function readLocal(slug) {
+    try {
+      const raw = localStorage.getItem(localKey(slug));
+      if (!raw) return null;
+      const value = JSON.parse(raw);
+      if (!value || typeof value.body !== "string") return null;
+      return value;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearLocal(slug) {
+    localStorage.removeItem(localKey(slug));
+    hideLocalNotice();
+  }
+
+  async function selectPage(slug, force = false) {
+    if (!force && state.dirty && !confirm("Des modifications ne sont pas enregistrées. Changer de page les abandonne. Continuer ?")) {
+      return;
+    }
+    try {
+      const page = await api("/legal/admin/pages/" + encodeURIComponent(slug));
+      state.current = page;
+      state.revision = page.revision;
+      state.dirty = false;
+      state.sourceMode = false;
+      titleInput.value = page.title;
+      editor.innerHTML = page.body;
+      source.value = page.body;
+      editor.hidden = false;
+      source.hidden = true;
+      $("sourceBtn").classList.remove("active");
+      $("viewPublic").href = "/legal/" + page.slug;
+      pageHeading.textContent = page.title;
+      updateStatus();
+      updateWordCount();
+      renderPageList();
+
+      const local = readLocal(slug);
+      if (local && local.body && local.body !== page.body) {
+        state.pendingLocal = local;
+        localNotice.hidden = false;
+      } else {
+        hideLocalNotice();
+        if (local && local.body === page.body) clearLocal(slug);
+      }
+    } catch (error) {
+      showToast(error.message || "Impossible de charger cette page.", "error");
+    }
+  }
+
+  function updateStatus() {
+    if (!state.current) { statusText.textContent = "—"; return; }
+    const page = state.current;
+    const bits = [];
+    if (!page.is_custom) bits.push("Texte par défaut (jamais modifié)");
+    else if (page.is_published) bits.push("Version publiée");
+    else bits.push("Brouillon non publié");
+    if (page.updated_at) bits.push("modifié le " + formatDate(page.updated_at));
+    if (page.updated_by) bits.push("par " + page.updated_by);
+    if (state.dirty) bits.push("modifications non enregistrées");
+    statusText.textContent = bits.join(" · ");
+  }
+
+  function updateWordCount() {
+    const text = getBody().replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").trim();
+    const words = text ? text.split(/\s+/).length : 0;
+    wordCount.textContent = words + " mot" + (words > 1 ? "s" : "");
+  }
+
+  function formatDate(value) {
+    try {
+      return new Date(value).toLocaleString("fr-FR", { dateStyle: "medium", timeStyle: "short" });
+    } catch (_) { return value; }
+  }
+
+  function getBody() {
+    return state.sourceMode ? source.value : editor.innerHTML;
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    updateStatus();
+    updateWordCount();
+    queueLocalSave();
+  }
+
+  function queueLocalSave() {
+    if (!state.current) return;
+    clearTimeout(localTimer);
+    localTimer = setTimeout(() => {
+      if (!state.current) return;
+      try {
+        localStorage.setItem(localKey(state.current.slug), JSON.stringify({
+          title: titleInput.value,
+          body: getBody(),
+          at: Date.now(),
+        }));
+      } catch (_) { /* quota plein : le serveur reste la source de vérité */ }
+    }, 600);
+  }
+
+  editor.addEventListener("input", markDirty);
+  source.addEventListener("input", () => { if (state.sourceMode) markDirty(); });
+  titleInput.addEventListener("input", markDirty);
+
+  $("restoreLocalBtn").addEventListener("click", () => {
+    if (!state.pendingLocal) return;
+    titleInput.value = state.pendingLocal.title || titleInput.value;
+    editor.innerHTML = state.pendingLocal.body;
+    source.value = state.pendingLocal.body;
+    hideLocalNotice();
+    markDirty();
+    showToast("Brouillon local restauré. Enregistrez ou publiez pour le conserver.");
+  });
+
+  $("dismissLocalBtn").addEventListener("click", () => {
+    if (state.current) clearLocal(state.current.slug);
+  });
+
+  // ── Barre d'outils ───────────────────────────────────────
+  document.querySelectorAll("[data-cmd]").forEach((button) => {
+    button.addEventListener("click", () => {
+      editor.focus();
+      document.execCommand(button.dataset.cmd, false, null);
+      markDirty();
+    });
+  });
+
+  document.querySelectorAll("[data-block]").forEach((button) => {
+    button.addEventListener("click", () => {
+      editor.focus();
+      document.execCommand("formatBlock", false, button.dataset.block);
+      markDirty();
+    });
+  });
+
+  $("linkBtn").addEventListener("click", () => {
+    const url = prompt("Adresse du lien (https://…, mailto:… ou /legal/…)");
+    if (!url) return;
+    editor.focus();
+    const selection = window.getSelection();
+    if (selection && selection.isCollapsed) {
+      const text = prompt("Texte à afficher pour ce lien", url) || url;
+      const safeUrl = url.replace(/"/g, "&quot;");
+      const safeText = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      document.execCommand("insertHTML", false, '<a href="' + safeUrl + '">' + safeText + "</a>");
+    } else {
+      document.execCommand("createLink", false, url);
+    }
+    markDirty();
+  });
+
+  $("tableBtn").addEventListener("click", () => {
+    editor.focus();
+    document.execCommand("insertHTML", false,
+      "<table><thead><tr><th>Colonne 1</th><th>Colonne 2</th></tr></thead>" +
+      "<tbody><tr><td>Valeur 1</td><td>Valeur 2</td></tr>" +
+      "<tr><td>Valeur 3</td><td>Valeur 4</td></tr></tbody></table><p><br></p>");
+    markDirty();
+  });
+
+  $("sourceBtn").addEventListener("click", () => {
+    if (!state.sourceMode) {
+      source.value = editor.innerHTML;
+      editor.hidden = true;
+      source.hidden = false;
+      state.sourceMode = true;
+      $("sourceBtn").classList.add("active");
+      source.focus();
+    } else {
+      editor.innerHTML = source.value;
+      editor.hidden = false;
+      source.hidden = true;
+      state.sourceMode = false;
+      $("sourceBtn").classList.remove("active");
+      markDirty();
+    }
+  });
+
+  // ── Enregistrement / publication ─────────────────────────
+  function setBusy(value) {
+    state.busy = value;
+    ["saveBtn", "publishBtn", "resetBtn"].forEach((id) => { $(id).disabled = value; });
+  }
+
+  function payload() {
+    return {
+      title: titleInput.value.trim(),
+      body: getBody(),
+      revision: state.revision || undefined,
+    };
+  }
+
+  function applyPage(page) {
+    state.current = page;
+    state.revision = page.revision;
+    state.dirty = false;
+    titleInput.value = page.title;
+    editor.innerHTML = page.body;
+    source.value = page.body;
+    pageHeading.textContent = page.title;
+    updateStatus();
+    updateWordCount();
+    renderPageList();
+    clearLocal(page.slug);
+  }
+
+  async function saveDraft() {
+    if (!state.current || state.busy) return;
+    if (!titleInput.value.trim()) { showToast("Le titre est obligatoire.", "error"); return; }
+    setBusy(true);
+    try {
+      const page = await api("/legal/admin/pages/" + encodeURIComponent(state.current.slug), {
+        method: "PUT",
+        body: JSON.stringify(payload()),
+      });
+      applyPage(page);
+      showToast("Brouillon enregistré. Il n'est pas encore visible publiquement.", "success");
+    } catch (error) {
+      showToast(error.message || "Enregistrement impossible.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function publish() {
+    if (!state.current || state.busy) return;
+    if (!titleInput.value.trim()) { showToast("Le titre est obligatoire.", "error"); return; }
+    if (!confirm("Publier cette version ? Elle remplacera immédiatement la page visible par les utilisateurs.")) return;
+    setBusy(true);
+    try {
+      const page = await api("/legal/admin/pages/" + encodeURIComponent(state.current.slug) + "/publish", {
+        method: "POST",
+        body: JSON.stringify(payload()),
+      });
+      applyPage(page);
+      showToast("Page publiée. Elle est visible sur /legal/" + page.slug, "success");
+    } catch (error) {
+      showToast(error.message || "Publication impossible.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetPage() {
+    if (!state.current || state.busy) return;
+    if (!confirm("Rétablir le texte par défaut ? La version publiée et le brouillon de cette page seront supprimés.")) return;
+    setBusy(true);
+    try {
+      const slug = state.current.slug;
+      await api("/legal/admin/pages/" + encodeURIComponent(slug), { method: "DELETE" });
+      state.dirty = false;
+      await selectPage(slug, true);
+      showToast("Texte par défaut rétabli.", "success");
+    } catch (error) {
+      showToast(error.message || "Rétablissement impossible.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $("saveBtn").addEventListener("click", saveDraft);
+  $("publishBtn").addEventListener("click", publish);
+  $("resetBtn").addEventListener("click", resetPage);
+
+  // ── Aperçu ───────────────────────────────────────────────
+  function openPreview() {
+    const title = titleInput.value.trim() || "Aperçu";
+    const body = getBody();
+    previewFrame.srcdoc = "<!doctype html><html lang='fr'><head><meta charset='utf-8'>" +
+      "<meta name='viewport' content='width=device-width, initial-scale=1'>" +
+      "<link rel='stylesheet' href='/legal/style.css'><title>" + escapeHtml(title) + "</title></head>" +
+      "<body><main><header><h1>TONDE</h1><p class='meta'>Votre temps a de la valeur · Aperçu non publié</p></header>" +
+      "<nav><a href='/legal'>Accueil</a><a href='/legal/privacy'>Confidentialité</a>" +
+      "<a href='/legal/terms'>Conditions d'utilisation</a><a href='/legal/notice'>Mentions légales</a>" +
+      "<a href='/legal/licenses'>Licences</a></nav>" + body + "</main></body></html>";
+    previewModal.hidden = false;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  $("previewBtn").addEventListener("click", openPreview);
+  $("closePreviewBtn").addEventListener("click", () => { previewModal.hidden = true; });
+  previewModal.addEventListener("click", (event) => {
+    if (event.target === previewModal) previewModal.hidden = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !previewModal.hidden) previewModal.hidden = true;
+  });
+
+  // ── Démarrage ────────────────────────────────────────────
+  async function boot() {
+    if (!state.token) { showLogin(""); return; }
+    try {
+      state.user = JSON.parse(sessionStorage.getItem(USER_KEY) || "null");
+      if (!state.user || state.user.role !== "super_admin") {
+        clearSession();
+        showLogin("Reconnectez-vous avec un compte super administrateur.");
+        return;
+      }
+      showApp();
+      await loadPages();
+    } catch (error) {
+      clearSession();
+      showLogin(error.message || "Session expirée. Reconnectez-vous.");
+    }
+  }
+
+  window.addEventListener("beforeunload", (event) => {
+    if (state.dirty) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>

@@ -38,3 +38,4 @@ from app.models.feedback import (                        # noqa: F401
     FeedbackStatus,
 )
 from app.models.user_device import UserDevice           # noqa: F401  B1bis : multi-appareils
+from app.models.legal_document import LegalDocument      # noqa: F401  Pages légales éditables

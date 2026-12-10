@@ -37,6 +37,7 @@ from app.routers import (
     exports,
     feedback,
     health,
+    legal,
     notifications,
     organizations,
     public,
@@ -81,6 +82,22 @@ async def lifespan(app: FastAPI):
     redis = await get_redis()
     await redis.ping()
     logger.info("Redis — Connexion établie")
+
+    # Pages légales : charger les versions publiées en mémoire. Une table
+    # absente (migration pas encore passée) ne doit pas empêcher l'API de
+    # démarrer : les textes par défaut restent disponibles.
+    try:
+        from app.core.database import AsyncSessionLocal
+        from app.services import legal_store
+
+        async with AsyncSessionLocal() as db:
+            published_count = await legal_store.load_published(db)
+        logger.info("Pages légales — %d version(s) publiée(s) chargée(s)", published_count)
+    except Exception:
+        logger.warning(
+            "Pages légales — cache non chargé, textes par défaut utilisés",
+            exc_info=True,
+        )
 
     # Listener Redis Pub/Sub en tâche asyncio de fond
     # Écoute tonde:events:* — couvre toutes les orgs — se reconnecte auto en cas d'erreur
@@ -187,6 +204,8 @@ async def record_request_metrics(request: Request, call_next):
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 app.include_router(health.router)  # /health, /health/live, /health/ready, /health/detailed
+app.include_router(legal.router)   # /legal, /legal/privacy, /legal/admin, ...
+app.include_router(legal.admin_router)  # /api/v1/legal/admin — super_admin uniquement
 app.include_router(auth.router,            prefix="/api/v1/auth",          tags=["🔐 Auth"])
 app.include_router(tickets.router,         prefix="/api/v1/tickets",       tags=["🎫 Tickets"])
 app.include_router(qape_review.router,     prefix="/api/v1/qape",          tags=["QAPE Review"])

@@ -319,7 +319,11 @@ def test_la_migration_025_suit_la_024_et_garde_une_seule_tete():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert script.get_heads() == ["025_paper_tickets"]
+    # Une seule tête : toute nouvelle migration doit s'enchaîner, jamais bifurquer.
+    heads = script.get_heads()
+    assert len(heads) == 1, f"têtes multiples : {heads}"
+    assert heads[0] == "026_legal_documents"
+    assert script.get_revision("026_legal_documents").down_revision == "025_paper_tickets"
     assert script.get_revision("025_paper_tickets").down_revision == "024_user_account_deletion"
 
 
