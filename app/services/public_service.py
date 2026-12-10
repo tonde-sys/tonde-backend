@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.redis import get_queue_size
+from app.core.redis import get_queue_sizes
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
 from app.models.organization import Organization
@@ -177,6 +177,7 @@ class PublicQueueService:
                 select(Ticket.agency_id, func.count(Ticket.id))
                 .where(
                     Ticket.agency_id.in_([branch.id for branch in branches]),
+                    Ticket.org_id == org_id,
                     Ticket.status == TicketStatus.WAITING,
                 )
                 .group_by(Ticket.agency_id)
@@ -218,7 +219,12 @@ class PublicQueueService:
         """
         services = (await self.db.execute(
             select(Service)
-            .where(Service.branch_id == branch_id, Service.is_active == True)  # noqa: E712
+            .join(Branch, Branch.id == Service.branch_id)
+            .where(
+                Service.branch_id == branch_id,
+                Service.org_id == Branch.org_id,
+                Service.is_active == True,  # noqa: E712
+            )
             .order_by(Service.ticket_prefix)
         )).scalars().all()
 
@@ -226,13 +232,17 @@ class PublicQueueService:
         estimates = {}
         if services:
             try:
-                estimates = await TicketService(self.db).estimate_service_queues(services)
+                estimates = await TicketService(self.db).estimate_service_queues(
+                    services, include_ticket_details=False
+                )
             except Exception as exc:  # ETA indisponible ne bloque pas la découverte publique
                 logger.warning("AWTE indisponible pour la liste des services (%s)", exc)
             rows = (await self.db.execute(
                 select(Ticket.service_id, func.count(Ticket.id))
                 .where(
                     Ticket.service_id.in_([service.id for service in services]),
+                    Ticket.org_id == services[0].org_id,
+                    Ticket.agency_id == branch_id,
                     Ticket.status == TicketStatus.WAITING,
                 )
                 .group_by(Ticket.service_id)
@@ -278,13 +288,15 @@ class PublicQueueService:
         service actif : nombre de personnes en attente, attente estimée pour un
         nouvel arrivant et dernier numéro appelé.
 
-        Coût : un nombre CONSTANT de requêtes, quel que soit le nombre de guichets
-        et de services. Cet endpoint est public et interrogé toutes les 7 s par
-        chaque poste de l'agence : la version précédente faisait une requête par
-        guichet et trois par service (≈ 30 requêtes pour 12 guichets et 6 services,
-        soit ~85 requêtes/s pour une seule agence). Les numéros en cours, les
-        derniers appelés et les durées moyennes sont désormais lus en une requête
-        groupée chacun.
+        Coût SQL constant quel que soit le nombre de guichets et de services.
+        Les tailles Redis sont lues en un pipeline, et l'ETA public utilise un
+        compte groupé sans charger toutes les lignes de tickets. Le WebSocket
+        pousse les invalidations : le client ne repoll pas cet endpoint.
+
+        La version précédente faisait une requête par guichet et trois par
+        service (≈ 30 requêtes pour 12 guichets et 6 services). Les numéros en
+        cours, les derniers appelés et les durées moyennes sont désormais lus
+        par requêtes groupées.
 
         Args:
             branch_id: Identifiant de la branch (visible dans le QR code de l'agence)
@@ -340,7 +352,9 @@ class PublicQueueService:
         service_ids = [service.id for service in services]
         waiting_counts = await self._waiting_counts(branch, services)
         try:
-            dynamic_estimates = await ticket_service.estimate_service_queues(list(services))
+            dynamic_estimates = await ticket_service.estimate_service_queues(
+                list(services), include_ticket_details=False
+            )
         except Exception as exc:  # noqa: BLE001 — l'écran public garde son ETA de repli
             logger.warning(f"AWTE indisponible pour l'agence {branch_id} ({exc})")
             dynamic_estimates = {}
@@ -408,10 +422,9 @@ class PublicQueueService:
         if not services:
             return {}
         try:
-            return {
-                service.id: await get_queue_size(branch.org_id, branch.id, service.id)
-                for service in services
-            }
+            return await get_queue_sizes(
+                branch.org_id, branch.id, [service.id for service in services]
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Redis indisponible pour l'écran de salle ({exc}) : repli sur la base")
             rows = (await self.db.execute(

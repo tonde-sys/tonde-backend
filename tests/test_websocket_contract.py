@@ -93,3 +93,65 @@ def test_websocket_routes_are_not_wrapped_by_slowapi():
         f"Ces routes WebSocket sont enveloppées par slowapi et lèveront "
         f"une exception à chaque connexion : {offenders}"
     )
+
+
+def test_public_branch_display_has_a_push_websocket():
+    """L'écran public peut s'abonner aux changements sans sonder en boucle."""
+    from starlette.routing import WebSocketRoute
+
+    app = _get_app()
+    paths = {
+        route.path for route in app.routes
+        if isinstance(route, WebSocketRoute)
+    }
+
+    assert "/api/v1/branches/{branch_id}/display/ws" in paths
+
+
+def test_public_branch_display_websocket_sends_snapshot_and_sync(monkeypatch):
+    """Le flux public fournit l'état initial et accepte une resynchronisation."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import public
+
+    class SessionContext:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+    class DisplayService:
+        def __init__(self, session):
+            pass
+
+        async def get_branch_display(self, branch_id):
+            return {"branch": {"id": branch_id}, "services": [], "counters": []}
+
+    async def allow_connection(websocket):
+        return True
+
+    monkeypatch.setattr(public, "AsyncSessionLocal", SessionContext)
+    monkeypatch.setattr(public, "PublicQueueService", DisplayService)
+    monkeypatch.setattr(public, "check_ws_rate_limit", allow_connection)
+
+    app = FastAPI()
+    app.include_router(public.router, prefix="/api/v1")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/branches/branch-1/display/ws") as websocket:
+            assert websocket.receive_json()["type"] == "connected"
+            snapshot = websocket.receive_json()
+            assert snapshot == {
+                "type": "display_snapshot",
+                "data": {
+                    "branch": {"id": "branch-1"},
+                    "services": [],
+                    "counters": [],
+                },
+            }
+
+            websocket.send_text("ping")
+            assert websocket.receive_json()["type"] == "pong"
+            websocket.send_text("sync")
+            assert websocket.receive_json() == snapshot

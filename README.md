@@ -143,12 +143,19 @@ Redis Pub/Sub
       ↓ listener background
 WebSocket Manager
       ↓ diffuse
-Clients (mobile Flutter, desktop Tauri)
+Clients (mobile Flutter, desktop Tauri, écran public)
 ```
 
 Les événements sont **publiés par les services métier** (jamais par les routers), puis relayés
 par chaque instance de l'API à ses clients. Une panne temps réel ne fait jamais échouer une
 opération métier : le client récupère son état au prochain `GET` ou à la reconnexion.
+
+L'écran public d'une agence ouvre `WS /api/v1/branches/{branch_id}/display/ws` :
+il reçoit un `display_snapshot` à la connexion, puis les événements de salle et
+les invalidations `counter_queue_changed`. À la réception d'une invalidation, il
+recharge `GET /api/v1/branches/{branch_id}/display` pour obtenir l'état agrégé.
+Les événements sont diffusés via le canal Redis de l'organisation
+(`tonde:events:{org_id}`), sans polling périodique.
 
 ### Événements WebSocket
 
@@ -163,6 +170,7 @@ opération métier : le client récupère son état au prochain `GET` ou à la r
 | `ticket_transferred` | le client du ticket | Transféré vers un autre service (nouveau numéro) |
 | `priority_updated` | le client du ticket | Priorité confirmée / rejetée par un agent |
 | `counter_open` / `counter_close` / `counter_pause` | toute la salle | État d'un guichet |
+| `counter_queue_changed` | guichets et écran public de l'agence | La file a changé ; recharger l'état public |
 | `broadcast_message` | toute la salle | Message général |
 
 **Reprise après coupure** : à chaque (re)connexion, le serveur envoie immédiatement un

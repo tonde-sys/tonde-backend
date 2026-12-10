@@ -8,6 +8,7 @@ une PR dédiée avec la bonne configuration.
 
 Les tests actuels couvrent les méthodes synchrones et utilitaires du manager.
 """
+import asyncio
 import pytest
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,7 +24,9 @@ def test_ws_manager_initializes_empty():
     manager = QueueWebSocketManager()
     assert manager.connections_by_ticket == {}
     assert manager.connections_by_agency == {}
+    assert manager.display_connections_by_agency == {}
     assert manager.counter_connections == {}
+    assert manager.counters_by_agency == {}
 
 
 def test_get_stats_empty():
@@ -33,6 +36,7 @@ def test_get_stats_empty():
     assert stats["clients_by_ticket"] == 0
     assert stats["agencies_tracked"] == 0
     assert stats["counter_connections"] == 0
+    assert stats["display_connections"] == 0
     assert stats["total_clients"] == 0
 
 
@@ -70,6 +74,78 @@ async def test_send_to_counter_no_connection_does_nothing():
     """send_to_counter() sans connexion ne lève pas d'exception."""
     manager = QueueWebSocketManager()
     await manager.send_to_counter("counter-inexistant", {"type": "test"})
+
+
+@pytest.mark.asyncio
+async def test_agency_broadcast_sends_to_connections_concurrently():
+    manager = QueueWebSocketManager()
+    all_started = asyncio.Event()
+    release = asyncio.Event()
+    started = 0
+
+    async def delayed_send(_message):
+        nonlocal started
+        started += 1
+        if started == 3:
+            all_started.set()
+        await release.wait()
+
+    sockets = [AsyncMock() for _ in range(3)]
+    for socket in sockets:
+        socket.send_text = delayed_send
+    manager.connections_by_agency["agency-1"] = set(sockets)
+    broadcast = asyncio.create_task(
+        manager.broadcast_to_agency("agency-1", {"type": "ticket_called"})
+    )
+    try:
+        await asyncio.wait_for(all_started.wait(), timeout=0.5)
+    finally:
+        release.set()
+    await broadcast
+    assert started == 3
+
+
+@pytest.mark.asyncio
+async def test_broadcast_cleanup_preserves_new_connections():
+    manager = QueueWebSocketManager()
+    send_started = asyncio.Event()
+    release = asyncio.Event()
+    old_socket = AsyncMock()
+
+    async def delayed_send(_message):
+        send_started.set()
+        await release.wait()
+
+    old_socket.send_text = delayed_send
+    manager.connections_by_agency["agency-1"] = {old_socket}
+    broadcast = asyncio.create_task(
+        manager.broadcast_to_agency("agency-1", {"type": "ticket_called"})
+    )
+    try:
+        await asyncio.wait_for(send_started.wait(), timeout=0.5)
+        manager.disconnect_client("old-ticket", "agency-1", old_socket)
+        new_socket = AsyncMock()
+        manager.connections_by_agency.setdefault("agency-1", set()).add(new_socket)
+    finally:
+        release.set()
+    await broadcast
+
+    assert manager.connections_by_agency["agency-1"] == {new_socket}
+
+
+@pytest.mark.asyncio
+async def test_counter_agency_index_tracks_last_connection():
+    manager = QueueWebSocketManager()
+    first, second = AsyncMock(), AsyncMock()
+
+    await manager.connect_counter(first, "counter-1", "agency-1")
+    await manager.connect_counter(second, "counter-1", "agency-1")
+    assert manager.counters_by_agency == {"agency-1": {"counter-1"}}
+
+    manager.disconnect_counter("counter-1", first)
+    assert manager.counters_by_agency == {"agency-1": {"counter-1"}}
+    manager.disconnect_counter("counter-1", second)
+    assert manager.counters_by_agency == {}
 
 
 @pytest.mark.asyncio
@@ -132,18 +208,21 @@ async def test_dispatch_event_routes_ticket_called():
     """_dispatch_event() route TICKET_CALLED vers broadcast_to_agency()."""
     manager = QueueWebSocketManager()
 
-    with patch.object(manager, "broadcast_to_agency", new_callable=AsyncMock) as mock_broadcast:
+    with patch.object(manager, "broadcast_to_agency", new_callable=AsyncMock) as mock_broadcast, \
+         patch.object(manager, "send_to_agency_displays", new_callable=AsyncMock) as mock_displays:
         await manager._dispatch_event({
             "type": EventType.TICKET_CALLED,
             "called_number": "A-5",
             "agency_id": "agency-xyz",
         })
 
-    mock_broadcast.assert_called_once_with("agency-xyz", {
+    event = {
         "type": EventType.TICKET_CALLED,
         "called_number": "A-5",
         "agency_id": "agency-xyz",
-    })
+    }
+    mock_broadcast.assert_awaited_once_with("agency-xyz", event)
+    mock_displays.assert_awaited_once_with("agency-xyz", event)
 
 
 @pytest.mark.asyncio
@@ -152,3 +231,56 @@ async def test_dispatch_event_unknown_type_does_nothing():
     manager = QueueWebSocketManager()
     # Ne doit pas lever d'exception
     await manager._dispatch_event({"type": "type_inconnu_xyz"})
+
+
+@pytest.mark.asyncio
+async def test_dispatch_queue_change_notifies_counters_and_public_displays():
+    """Une invalidation de file atteint les guichets et les écrans de salle."""
+    manager = QueueWebSocketManager()
+    event = {
+        "type": EventType.COUNTER_QUEUE_CHANGED.value,
+        "agency_id": "agency-1",
+        "reason": "ticket_created",
+    }
+
+    with patch.object(manager, "send_to_agency_counters", new_callable=AsyncMock) as counters, \
+         patch.object(manager, "send_to_agency_displays", new_callable=AsyncMock) as displays:
+        await manager._dispatch_event(event)
+
+    counters.assert_awaited_once_with("agency-1", event)
+    displays.assert_awaited_once_with("agency-1", event)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_counter_status_notifies_desktop_and_public_displays():
+    """Les changements d'état guichet sont poussés à l'agent et à la salle."""
+    manager = QueueWebSocketManager()
+    event = {
+        "type": EventType.COUNTER_PAUSE.value,
+        "agency_id": "agency-1",
+        "counter_id": "counter-1",
+        "counter_name": "Guichet 1",
+    }
+
+    with patch.object(manager, "broadcast_to_agency", new_callable=AsyncMock) as agency, \
+         patch.object(manager, "send_to_agency_counters", new_callable=AsyncMock) as counters, \
+         patch.object(manager, "send_to_agency_displays", new_callable=AsyncMock) as displays:
+        await manager._dispatch_event(event)
+
+    agency.assert_awaited_once_with("agency-1", event)
+    counters.assert_awaited_once_with("agency-1", event)
+    displays.assert_awaited_once_with("agency-1", event)
+
+
+@pytest.mark.asyncio
+async def test_display_connections_are_removed_individually():
+    """Déconnecter un écran ne retire pas les autres écouteurs de l'agence."""
+    manager = QueueWebSocketManager()
+    display_a = AsyncMock()
+    display_b = AsyncMock()
+
+    await manager.connect_display(display_a, "agency-1")
+    await manager.connect_display(display_b, "agency-1")
+    manager.disconnect_display("agency-1", display_a)
+
+    assert manager.display_connections_by_agency == {"agency-1": {display_b}}

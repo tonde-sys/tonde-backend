@@ -14,7 +14,7 @@ Utilisation dans un test :
 """
 import pytest
 import pytest_asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -101,6 +101,19 @@ def mock_redis():
         redis_mock.zrem = AsyncMock(return_value=1)
         redis_mock.ping = AsyncMock(return_value=True)
         redis_mock.publish = AsyncMock(return_value=1)
+
+        class _Pipeline:
+            def __init__(self):
+                self.keys = []
+
+            def zcard(self, key):
+                self.keys.append(key)
+                return self
+
+            async def execute(self):
+                return [await redis_mock.zcard(key) for key in self.keys]
+
+        redis_mock.pipeline = Mock(side_effect=lambda **_kwargs: _Pipeline())
         mock.return_value = redis_mock
         yield redis_mock
 

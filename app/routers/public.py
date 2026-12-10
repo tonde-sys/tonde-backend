@@ -1,17 +1,21 @@
 """
 Router Public — endpoints sans authentification pour la salle d'attente.
 
-  GET /api/v1/branches/{branch_id}/display   écran TV / QR d'agence
+  GET /api/v1/branches/{branch_id}/display       écran TV / QR d'agence
+  WS  /api/v1/branches/{branch_id}/display/ws    push écran TV
 
 Aucune donnée personnelle n'est exposée. Limité en débit par IP.
 """
-from fastapi import APIRouter, Depends, Request
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
-from app.core.middlewares import limiter
+from app.core.database import AsyncSessionLocal, get_db
+from app.core.middlewares import check_ws_rate_limit, limiter
 from app.schemas.organization import PublicOrganizationResponse
 from app.services.public_service import PublicQueueService
+from app.websocket.queue_ws import ws_manager
 
 router = APIRouter()
 
@@ -80,3 +84,48 @@ async def branch_display(
     l'agence (le client voit les services disponibles avant de prendre un ticket).
     """
     return {"success": True, "data": await PublicQueueService(db).get_branch_display(branch_id)}
+
+
+@router.websocket("/branches/{branch_id}/display/ws")
+async def branch_display_websocket(websocket: WebSocket, branch_id: str) -> None:
+    """
+    Flux push public pour l'écran de salle d'une agence.
+
+    Envoie un snapshot à la connexion, puis les événements publics de salle et
+    les invalidations de file. Après une invalidation, le client recharge
+    `GET /branches/{branch_id}/display` pour obtenir l'état agrégé à jour.
+    """
+    if not await check_ws_rate_limit(websocket):
+        await websocket.close(code=4029, reason="Trop de connexions")
+        return
+
+    await ws_manager.connect_display(websocket, branch_id)
+
+    async def send_snapshot() -> None:
+        async with AsyncSessionLocal() as session:
+            snapshot = await PublicQueueService(session).get_branch_display(branch_id)
+        await websocket.send_text(json.dumps({
+            "type": "display_snapshot",
+            "data": snapshot,
+        }, default=str))
+
+    try:
+        await websocket.send_text('{"type": "connected", "message": "Écran connecté"}')
+        await send_snapshot()
+
+        while True:
+            data = (await websocket.receive_text()).strip()
+            if data == "ping":
+                await websocket.send_text('{"type": "pong"}')
+            elif data == "sync":
+                await send_snapshot()
+
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            await websocket.close(code=4004, reason="Agence introuvable")
+            return
+        raise
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_manager.disconnect_display(branch_id, websocket)
