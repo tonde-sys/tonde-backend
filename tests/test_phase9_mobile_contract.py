@@ -21,7 +21,8 @@ from sqlalchemy import select
 
 from app.models.branch import Branch
 from app.models.organization import Organization
-from app.models.ticket import Ticket, TicketStatus
+from app.models.ticket import Ticket, TicketPriority, TicketStatus
+from app.services.public_service import PublicQueueService
 from tests.http_helpers import (  # noqa: F401  (fixtures importées par nom)
     api, auth, make_branch, make_org, make_service, make_user, make_world, real_redis,
 )
@@ -405,3 +406,29 @@ async def test_services_publics_masquent_les_inactifs(api, db_session):
 
     items = (await api.get(f"/api/v1/branches/{branch.id}/services")).json()["data"]
     assert items == []
+
+
+@pytest.mark.asyncio
+async def test_aggregats_publics_ne_comptent_pas_les_tickets_dun_autre_tenant(db_session):
+    org, branch, service, *_ = await make_world(db_session)
+    foreign_org = await make_org(db_session)
+    foreign_client = await make_user(db_session, org_id=foreign_org.id)
+    db_session.add(Ticket(
+        number="A-999",
+        prefix=service.ticket_prefix,
+        sequence=999,
+        user_id=foreign_client.id,
+        org_id=foreign_org.id,
+        agency_id=branch.id,
+        service_id=service.id,
+        status=TicketStatus.WAITING,
+        priority=TicketPriority.STANDARD,
+    ))
+    await db_session.commit()
+
+    public = PublicQueueService(db_session)
+    branches = await public.list_branches(org.id)
+    services = await public.list_services(branch.id)
+
+    assert branches[0]["waiting_count"] == 0
+    assert services[0]["waiting_count"] == 0

@@ -61,7 +61,12 @@ class EtaEstimator:
         *,
         now: datetime | None = None,
         persist_forecasts: bool = False,
+        include_ticket_details: bool = True,
     ) -> dict[str, ServiceQueueEstimate]:
+        """Estimate one or more service queues; summary mode avoids ticket hydration."""
+        if persist_forecasts and not include_ticket_details:
+            raise ValueError("Persisting forecasts requires per-ticket ETA details")
+
         requested_targets = {service.id: service for service in services}
         if not requested_targets:
             return {}
@@ -90,24 +95,42 @@ class EtaEstimator:
         invalid_target_ids = set(requested_targets) - set(targets)
         service_ids = list(catalog)
 
-        waiting_rows = (await self.db.execute(
-            select(Ticket).where(
-                Ticket.org_id.in_(org_ids),
-                Ticket.agency_id.in_(branch_ids),
-                Ticket.service_id.in_(targets),
-                Ticket.status == TicketStatus.WAITING,
-            )
-        )).scalars().all()
         waiting_by_service: dict[str, list[Ticket]] = {key: [] for key in targets}
-        for ticket in waiting_rows:
-            waiting_by_service.setdefault(ticket.service_id, []).append(ticket)
-        for queue in waiting_by_service.values():
-            queue.sort(key=lambda ticket: (
-                -PRIORITY_SCORES[ticket.priority],
-                ticket.queue_sequence,
-                _as_utc(ticket.created_at),
-                ticket.id,
-            ))
+        waiting_counts: dict[str, int] = {}
+        if include_ticket_details:
+            waiting_rows = (await self.db.execute(
+                select(Ticket).where(
+                    Ticket.org_id.in_(org_ids),
+                    Ticket.agency_id.in_(branch_ids),
+                    Ticket.service_id.in_(targets),
+                    Ticket.status == TicketStatus.WAITING,
+                )
+            )).scalars().all()
+            for ticket in waiting_rows:
+                waiting_by_service.setdefault(ticket.service_id, []).append(ticket)
+            for queue in waiting_by_service.values():
+                queue.sort(key=lambda ticket: (
+                    -PRIORITY_SCORES[ticket.priority],
+                    ticket.queue_sequence,
+                    _as_utc(ticket.created_at),
+                    ticket.id,
+                ))
+            waiting_counts = {
+                service_id: len(queue)
+                for service_id, queue in waiting_by_service.items()
+            }
+        else:
+            waiting_rows = (await self.db.execute(
+                select(Ticket.service_id, func.count(Ticket.id))
+                .where(
+                    Ticket.org_id.in_(org_ids),
+                    Ticket.agency_id.in_(branch_ids),
+                    Ticket.service_id.in_(targets),
+                    Ticket.status == TicketStatus.WAITING,
+                )
+                .group_by(Ticket.service_id)
+            )).all()
+            waiting_counts = {service_id: count for service_id, count in waiting_rows}
 
         counters = (await self.db.execute(
             select(Counter)
@@ -256,18 +279,21 @@ class EtaEstimator:
 
             ticket_details: dict[str, EtaValue] = {}
             ticket_minutes: dict[str, int] = {}
-            for ticket in waiting_by_service.get(service_id, []):
+            queue = waiting_by_service.get(service_id, [])
+            for index in range(waiting_counts.get(service_id, 0)):
                 lane = min(lanes, key=lambda item: (item.free_in_seconds, item.counter_id))
                 seconds, level, count = self._duration_for(
                     target, lane.counter_id, service_profile_by_id, counter_profile_by_key
                 )
-                confidence = _confidence(
-                    level, count, lane.confidence_penalty,
-                    target.eta_min_service_samples, target.eta_min_counter_samples,
-                )
-                value = EtaValue(lane.free_in_seconds, confidence, level, count)
-                ticket_details[ticket.id] = value
-                ticket_minutes[ticket.id] = _ceil_minutes(lane.free_in_seconds)
+                if include_ticket_details:
+                    ticket = queue[index]
+                    confidence = _confidence(
+                        level, count, lane.confidence_penalty,
+                        target.eta_min_service_samples, target.eta_min_counter_samples,
+                    )
+                    value = EtaValue(lane.free_in_seconds, confidence, level, count)
+                    ticket_details[ticket.id] = value
+                    ticket_minutes[ticket.id] = _ceil_minutes(lane.free_in_seconds)
                 lane.free_in_seconds += max(0, int(round(seconds)))
 
             next_lane = min(lanes, key=lambda item: (item.free_in_seconds, item.counter_id))

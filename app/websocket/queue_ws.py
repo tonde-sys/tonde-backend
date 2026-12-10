@@ -68,6 +68,40 @@ COUNTER_BROADCAST_EVENTS = {
     EventType.COUNTER_QUEUE_CHANGED.value,
 }
 
+# Événements de disponibilité des guichets : le client desktop connecté à un
+# guichet de l'agence doit aussi actualiser son état, pas seulement la salle.
+COUNTER_STATUS_EVENTS = {
+    EventType.COUNTER_OPEN.value,
+    EventType.COUNTER_CLOSE.value,
+    EventType.COUNTER_PAUSE.value,
+    EventType.COUNTER_RESUME.value,
+}
+
+_MAX_CONCURRENT_WS_SENDS = 64
+
+
+async def _send_to_connections(
+    connections: list[WebSocket], message: str
+) -> dict[WebSocket, Exception]:
+    """Fan out concurrently with bounded task count; return failed sockets."""
+    failures: dict[WebSocket, Exception] = {}
+    next_connection = 0
+
+    async def send_batch() -> None:
+        nonlocal next_connection
+        while next_connection < len(connections):
+            websocket = connections[next_connection]
+            next_connection += 1
+            try:
+                await websocket.send_text(message)
+            except Exception as exc:  # noqa: BLE001 — isolate one broken client
+                failures[websocket] = exc
+
+    workers = min(len(connections), _MAX_CONCURRENT_WS_SENDS)
+    if workers:
+        await asyncio.gather(*(send_batch() for _ in range(workers)))
+    return failures
+
 
 class QueueWebSocketManager:
     """
@@ -76,6 +110,7 @@ class QueueWebSocketManager:
     Indexation des connexions :
       connections_by_ticket  : ticket_id  → Set[WebSocket] (client mobile, N appareils)
       connections_by_agency  : agency_id  → Set[WebSocket] (broadcast salle)
+      display_connections_by_agency : agency_id → Set[WebSocket] (écrans publics)
       counter_connections    : counter_id → Set[WebSocket] (guichetier desktop)
 
     Un même ticket (ou un même guichet) peut être suivi depuis plusieurs
@@ -92,11 +127,14 @@ class QueueWebSocketManager:
         self.connections_by_ticket: Dict[str, Set[WebSocket]] = {}
         # Tous les clients d'une agence → broadcast salle d'attente
         self.connections_by_agency: Dict[str, Set[WebSocket]] = {}
+        # Écrans publics d'une agence → invalidations de l'affichage
+        self.display_connections_by_agency: Dict[str, Set[WebSocket]] = {}
         # Guichetiers desktop (plusieurs écrans possibles)
         self.counter_connections: Dict[str, Set[WebSocket]] = {}
         # counter_id → agency_id : nécessaire pour router un événement de file
         # vers tous les écrans d'une agence sans connaître la base.
         self.counter_agency: Dict[str, str] = {}
+        self.counters_by_agency: Dict[str, Set[str]] = {}
 
     # ── Connexions ────────────────────────────────────────────────────────────
 
@@ -140,10 +178,27 @@ class QueueWebSocketManager:
         await websocket.accept()
         self.counter_connections.setdefault(counter_id, set()).add(websocket)
         if agency_id:
+            previous_agency = self.counter_agency.get(counter_id)
+            if previous_agency and previous_agency != agency_id:
+                previous_counters = self.counters_by_agency.get(previous_agency)
+                if previous_counters is not None:
+                    previous_counters.discard(counter_id)
+                    if not previous_counters:
+                        self.counters_by_agency.pop(previous_agency, None)
             self.counter_agency[counter_id] = agency_id
+            self.counters_by_agency.setdefault(agency_id, set()).add(counter_id)
         logger.info(
             f"WS guichet connecté — counter={counter_id} | agency={agency_id} | "
             f"écrans={len(self.counter_connections[counter_id])}"
+        )
+
+    async def connect_display(self, websocket: WebSocket, agency_id: str) -> None:
+        """Enregistre un écran public qui écoute les changements de son agence."""
+        await websocket.accept()
+        self.display_connections_by_agency.setdefault(agency_id, set()).add(websocket)
+        logger.info(
+            f"WS écran connecté — agency={agency_id} | "
+            f"écrans={len(self.display_connections_by_agency[agency_id])}"
         )
 
     def disconnect_client(
@@ -201,8 +256,23 @@ class QueueWebSocketManager:
         # L'index d'agence ne survit pas au dernier écran du guichet : sinon il
         # pointerait indéfiniment vers un guichet dont plus personne n'écoute.
         if counter_id not in self.counter_connections:
-            self.counter_agency.pop(counter_id, None)
+            agency_id = self.counter_agency.pop(counter_id, None)
+            if agency_id:
+                agency_counters = self.counters_by_agency.get(agency_id)
+                if agency_counters is not None:
+                    agency_counters.discard(counter_id)
+                    if not agency_counters:
+                        self.counters_by_agency.pop(agency_id, None)
         logger.info(f"WS guichet déconnecté — counter={counter_id}")
+
+    def disconnect_display(self, agency_id: str, websocket: WebSocket) -> None:
+        """Retire une connexion d'écran sans affecter les autres écrans."""
+        connections = self.display_connections_by_agency.get(agency_id)
+        if connections is None:
+            return
+        connections.discard(websocket)
+        if not connections:
+            self.display_connections_by_agency.pop(agency_id, None)
 
     # ── Envoi ciblé ───────────────────────────────────────────────────────────
 
@@ -219,17 +289,13 @@ class QueueWebSocketManager:
             return
 
         message = json.dumps(data)
-        dead: Set[WebSocket] = set()
-        for websocket in list(connections):
-            try:
-                await websocket.send_text(message)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"Échec envoi WS ticket={ticket_id} : {e}")
-                dead.add(websocket)
+        failed = await _send_to_connections(list(connections), message)
+        for websocket, error in failed.items():
+            logger.warning(f"Échec envoi WS ticket={ticket_id} : {error}")
 
-        if dead:
-            connections -= dead
-            if not connections:
+        if failed:
+            connections.difference_update(failed)
+            if not connections and self.connections_by_ticket.get(ticket_id) is connections:
                 self.connections_by_ticket.pop(ticket_id, None)
 
     async def send_to_counter(self, counter_id: str, data: dict) -> None:
@@ -239,17 +305,13 @@ class QueueWebSocketManager:
             return
 
         message = json.dumps(data)
-        dead: Set[WebSocket] = set()
-        for websocket in list(connections):
-            try:
-                await websocket.send_text(message)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"Échec envoi WS counter={counter_id} : {e}")
-                dead.add(websocket)
+        failed = await _send_to_connections(list(connections), message)
+        for websocket, error in failed.items():
+            logger.warning(f"Échec envoi WS counter={counter_id} : {error}")
 
-        if dead:
-            connections -= dead
-            if not connections:
+        if failed:
+            connections.difference_update(failed)
+            if not connections and self.counter_connections.get(counter_id) is connections:
                 self.counter_connections.pop(counter_id, None)
 
     # ── Broadcast ─────────────────────────────────────────────────────────────
@@ -264,18 +326,15 @@ class QueueWebSocketManager:
             return
 
         message = json.dumps(data)
-        disconnected: Set[WebSocket] = set()
-
-        for websocket in self.connections_by_agency[agency_id]:
-            try:
-                await websocket.send_text(message)
-            except Exception:
-                disconnected.add(websocket)
+        connections = self.connections_by_agency[agency_id]
+        disconnected = await _send_to_connections(list(connections), message)
 
         # Nettoyer les connexions mortes
         if disconnected:
-            self.connections_by_agency[agency_id] -= disconnected
+            connections.difference_update(disconnected)
             logger.debug(f"Nettoyage {len(disconnected)} connexions mortes — agency={agency_id}")
+        if not connections and self.connections_by_agency.get(agency_id) is connections:
+            self.connections_by_agency.pop(agency_id, None)
 
     async def send_to_agency_counters(self, agency_id: str, data: dict) -> None:
         """
@@ -286,15 +345,42 @@ class QueueWebSocketManager:
         poste desktop n'apprenait rien en temps réel et devait interroger l'API
         toutes les 7 secondes pour voir arriver un client.
 
-        Chaque guichet reçoit une copie séparée (`send_to_counter`), pour qu'un
-        écran mort n'empêche pas les autres d'être servis.
+        Les écrans sont desservis par lots concurrents bornés, pour limiter la
+        latence de diffusion sans créer une tâche par connexion.
         """
-        counter_ids = [
-            counter_id for counter_id, agency in list(self.counter_agency.items())
-            if agency == agency_id and counter_id in self.counter_connections
-        ]
-        for counter_id in counter_ids:
-            await self.send_to_counter(counter_id, data)
+        counter_ids = tuple(self.counters_by_agency.get(agency_id, ()))
+        message = json.dumps(data)
+        connections = {
+            websocket
+            for counter_id in counter_ids
+            for websocket in self.counter_connections.get(counter_id, ())
+        }
+        failed = await _send_to_connections(list(connections), message)
+        for websocket, error in failed.items():
+            logger.warning(f"Échec envoi WS agence={agency_id} : {error}")
+        if failed:
+            for counter_id in counter_ids:
+                counter_connections = self.counter_connections.get(counter_id)
+                if counter_connections is None:
+                    continue
+                counter_connections.difference_update(failed)
+                if not counter_connections:
+                    self.disconnect_counter(counter_id)
+
+    async def send_to_agency_displays(self, agency_id: str, data: dict) -> None:
+        """Envoie un événement public aux écrans de salle de l'agence."""
+        connections = self.display_connections_by_agency.get(agency_id)
+        if not connections:
+            return
+
+        message = json.dumps(data)
+        dead = await _send_to_connections(list(connections), message)
+        for websocket, error in dead.items():
+            logger.warning(f"Échec envoi WS écran agency={agency_id} : {error}")
+
+        connections.difference_update(dead)
+        if not connections and self.display_connections_by_agency.get(agency_id) is connections:
+            self.display_connections_by_agency.pop(agency_id, None)
 
     # ── Événements métier ─────────────────────────────────────────────────────
 
@@ -396,11 +482,22 @@ class QueueWebSocketManager:
 
         # Événements de SALLE : tous les clients connectés à la branch
         elif event_type in AGENCY_BROADCAST_EVENTS:
-            await self.broadcast_to_agency(event["agency_id"], event)
+            deliveries = [
+                self.broadcast_to_agency(event["agency_id"], event),
+                self.send_to_agency_displays(event["agency_id"], event),
+            ]
+            if event_type in COUNTER_STATUS_EVENTS:
+                deliveries.append(
+                    self.send_to_agency_counters(event["agency_id"], event)
+                )
+            await asyncio.gather(*deliveries)
 
         # Événements de GUICHET : tous les écrans de guichet de la branch
         elif event_type in COUNTER_BROADCAST_EVENTS:
-            await self.send_to_agency_counters(event["agency_id"], event)
+            await asyncio.gather(
+                self.send_to_agency_counters(event["agency_id"], event),
+                self.send_to_agency_displays(event["agency_id"], event),
+            )
 
         # État complet d'une file → un QUEUE_UPDATE individuel par client local
         elif event_type == EventType.QUEUE_SNAPSHOT.value:
@@ -482,6 +579,9 @@ class QueueWebSocketManager:
             "clients_by_ticket": len(self.connections_by_ticket),
             "agencies_tracked": len(self.connections_by_agency),
             "counter_connections": len(self.counter_connections),
+            "display_connections": sum(
+                len(ws_set) for ws_set in self.display_connections_by_agency.values()
+            ),
             # Nombre d'APPAREILS (pas de tickets) : un client sur téléphone +
             # tablette compte pour deux. C'est la mesure utile pour dimensionner
             # le fan-out des messages.

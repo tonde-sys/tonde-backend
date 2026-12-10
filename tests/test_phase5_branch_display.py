@@ -12,11 +12,13 @@ C'est la seule formulation qui ne se dégrade pas au prochain service ajouté.
 """
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import event
 
+from app.core import redis as redis_module
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
 from app.models.organization import Organization
@@ -218,6 +220,51 @@ async def test_eta_de_lecran_public_utilise_la_projection_dynamique(agence, db_s
     assert par_prefixe["B"]["estimated_wait_minutes"] == estimates[credit.id].next_ticket_minutes
 
 
+@pytest.mark.asyncio
+async def test_eta_resume_evite_de_charger_chaque_ticket(agence, db_session, db_engine):
+    _, _, depot, *_ = agence
+    full = (await EtaEstimator(db_session).estimate_many([depot]))[depot.id]
+
+    with QueryCounter(db_engine) as queries:
+        summary = (await EtaEstimator(db_session).estimate_many(
+            [depot], include_ticket_details=False
+        ))[depot.id]
+
+    assert summary.ticket_details == {}
+    assert summary.next_ticket_minutes == full.next_ticket_minutes
+    waiting_count_queries = [
+        statement.lower()
+        for statement in queries.statements
+        if "from tickets" in statement.lower() and "count(tickets.id)" in statement.lower()
+    ]
+    assert waiting_count_queries, "le mode résumé doit utiliser le compte SQL agrégé"
+
+
+@pytest.mark.asyncio
+async def test_redis_batch_lit_les_files_par_pipeline(monkeypatch):
+    pipeline = Mock()
+    pipeline.zcard.return_value = pipeline
+    pipeline.execute = AsyncMock(return_value=[4, 0])
+    client = Mock()
+    client.pipeline.return_value = pipeline
+
+    async def get_client():
+        return client
+
+    monkeypatch.setattr(redis_module, "get_redis", get_client)
+
+    result = await redis_module.get_queue_sizes("org-1", "branch-1", ["service-1", "service-2"])
+
+    assert result == {"service-1": 4, "service-2": 0}
+    client.pipeline.assert_called_once_with(transaction=False)
+    assert pipeline.zcard.call_count == 2
+    assert [call.args[0] for call in pipeline.zcard.call_args_list] == [
+        "tonde:org-1:branch-1:service-1:queue",
+        "tonde:org-1:branch-1:service-2:queue",
+    ]
+    assert pipeline.execute.await_count == 1
+
+
 def test_ewma_met_a_jour_la_duree_depuis_la_configuration_initiale():
     """Une observation réelle pèse selon le coefficient configuré du service."""
     assert ewma_step(600, 360, alpha=0.25) == 540
@@ -298,7 +345,7 @@ async def test_repli_redis_ne_cree_pas_de_n_plus_un(agence, db_session, db_engin
     async def redis_ko(*_args, **_kwargs):
         raise ConnectionError("Redis injoignable")
 
-    monkeypatch.setattr(public_service_module, "get_queue_size", redis_ko)
+    monkeypatch.setattr(public_service_module, "get_queue_sizes", redis_ko)
     ecran = PublicQueueService(db_session)
 
     with QueryCounter(db_engine) as petit:

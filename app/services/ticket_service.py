@@ -2792,10 +2792,12 @@ class TicketService:
     # ══ ETA ════════════════════════════════════════════════════════════════════
 
     async def estimate_service_queues(
-        self, services: list[Service]
+        self, services: list[Service], *, include_ticket_details: bool = True
     ) -> dict[str, ServiceQueueEstimate]:
-        """Retourne les ETA dynamiques groupées, avec état indisponible explicite."""
-        return await EtaEstimator(self.db).estimate_many(services)
+        """Retourne les ETA groupées, avec état indisponible explicite."""
+        return await EtaEstimator(self.db).estimate_many(
+            services, include_ticket_details=include_ticket_details
+        )
 
     async def estimate_ticket_wait_minutes(
         self,

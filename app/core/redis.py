@@ -486,6 +486,24 @@ async def get_queue_size(org_id: str, agency_id: str, service_id: str) -> int:
     return await r.zcard(_queue_key(org_id, agency_id, service_id))
 
 
+async def get_queue_sizes(
+    org_id: str, agency_id: str, service_ids: list[str]
+) -> dict[str, int]:
+    """Lit plusieurs tailles de file en une seule interaction réseau Redis."""
+    if not service_ids:
+        return {}
+
+    r = await get_redis()
+    pipeline = r.pipeline(transaction=False)
+    for service_id in service_ids:
+        pipeline.zcard(_queue_key(org_id, agency_id, service_id))
+    counts = await pipeline.execute()
+    return {
+        service_id: int(count or 0)
+        for service_id, count in zip(service_ids, counts)
+    }
+
+
 async def remove_from_queue(org_id: str, agency_id: str, service_id: str, ticket_id: str) -> None:
     """Retire un ticket de la file du service (appelé, annulé ou expiré)."""
     r = await get_redis()
