@@ -137,6 +137,19 @@ _URGENT_TYPES = frozenset({"ticket_called", "absent_warning"})
 CHANNEL_URGENT = "tonde_queue_urgent_v2"
 CHANNEL_PROGRESS = "tonde_queue_progress_v2"
 
+# Canal intermédiaire (application mobile >= 1.2) : bannière et son court du
+# système, sans la sonnerie d'appel. « Vous êtes le prochain » doit se voir
+# application fermée, sans que le client croie être appelé.
+CHANNEL_ALERT = "tonde_queue_alerts_v1"
+_ALERT_TYPES = frozenset({
+    "next_in_line",
+    "turn_approaching",
+    "absent",
+    "expired",
+    "cancelled",
+    "transferred",
+})
+
 # Sonnerie d'appel, livrée dans `android/app/src/main/res/raw/ticket_called.mp3`.
 # Le nom est celui de la ressource, sans extension : c'est ce qu'attend FCM.
 URGENT_SOUND = "ticket_called"
@@ -171,13 +184,16 @@ def build_message(
     """
     payload = {k: str(v) for k, v in (data or {}).items()}
     urgent = payload.get("type") in _URGENT_TYPES
+    alert = not urgent and payload.get("type") in _ALERT_TYPES
     ticket_id = payload.get("ticket_id")
     # Un fil par ticket : les notifications d'une même file se remplacent au
     # lieu de s'empiler (« encore 5 personnes », puis « 4 », puis « 3 »…).
     thread = f"ticket-{ticket_id}" if ticket_id else "tonde"
 
     android_notification: dict = {
-        "channel_id": CHANNEL_URGENT if urgent else CHANNEL_PROGRESS,
+        "channel_id": (
+            CHANNEL_URGENT if urgent else CHANNEL_ALERT if alert else CHANNEL_PROGRESS
+        ),
         "icon": SMALL_ICON,
         "color": BRAND_COLOR,
         # Lisible sans déverrouiller : le numéro et le guichet ne sont pas
@@ -187,7 +203,9 @@ def build_message(
         # est en arrière-plan.
         "click_action": "FLUTTER_NOTIFICATION_CLICK",
         "tag": thread,
-        "notification_priority": "PRIORITY_MAX" if urgent else "PRIORITY_DEFAULT",
+        "notification_priority": (
+            "PRIORITY_MAX" if urgent else "PRIORITY_HIGH" if alert else "PRIORITY_DEFAULT"
+        ),
     }
 
     # Sonnerie et vibration ne concernent que l'appel : une mise à jour de
@@ -203,6 +221,11 @@ def build_message(
         # désactivées : sinon Android substitue son propre motif.
         android_notification["default_vibrate_timings"] = False
         android_notification["vibrate_timings"] = URGENT_VIBRATION
+    elif alert:
+        # Son et vibration par défaut du système : on attire l'oeil sans
+        # imiter l'appel.
+        android_notification["default_sound"] = True
+        android_notification["default_vibrate_timings"] = True
     else:
         # Le canal de progression est muet et immobile (voir
         # `LocalNotificationService`) : on le dit aussi ici pour le cas où

@@ -36,6 +36,7 @@ CONTEXT = {
     "seconds_left": 60,
     "wait_minutes": 45,
     "minutes_left": 120,
+    "people_ahead": 3,
     "reason": "cloture par l'agence",
 }
 
@@ -44,7 +45,7 @@ CONTEXT = {
 
 def test_catalogue_couvre_tous_les_evenements_et_trois_langues():
     """Aucun événement ne doit manquer sa traduction : le client lit en direct."""
-    assert len(EVENTS) == 9
+    assert len(EVENTS) == 11
     assert set(LANGUAGES) == {"fr", "en", "rn"}
     for event in EVENTS:
         for language in LANGUAGES:

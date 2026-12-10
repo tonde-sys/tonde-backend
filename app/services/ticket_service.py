@@ -104,6 +104,13 @@ ACTIVE_STATUSES: list[TicketStatus] = [
 # Paliers de rappel « il vous reste ... ». Ordre croissant volontaire : un ticket
 # dont l'ETA passe brutalement à 20 min reçoit le rappel 30 min, pas les trois.
 # Les paliers déjà envoyés sont mémorisés dans Redis (`mark_once`).
+#
+# Tête de file : les QUEUE_FRONT_SIZE premiers tickets en attente reçoivent un
+# push « vous êtes le prochain » (position 1) ou « votre tour approche »
+# (positions 2 à 4), une seule fois par palier. Aligné sur l'application
+# mobile, qui annonce le tour proche à trois personnes devant ou moins.
+QUEUE_FRONT_SIZE = 4
+QUEUE_FRONT_TTL_SECONDS = 12 * 3600
 ETA_MILESTONES_MINUTES: tuple[int, ...] = (30, 60, 120)
 
 STATUS_TO_LOG_ACTION: dict[TicketStatus, QueueLogAction] = {
@@ -2788,6 +2795,46 @@ class TicketService:
                 await self.db.commit()
         except Exception as exc:  # noqa: BLE001 — jamais bloquant
             logger.error(f"Snapshot de file non publié (service={service_id}): {exc}")
+            return
+        await self._notify_queue_front(org_id, ids[:QUEUE_FRONT_SIZE])
+
+    async def _notify_queue_front(self, org_id: str, ticket_ids: list[str]) -> None:
+        """
+        Push « vous êtes le prochain » / « votre tour approche » à la tête de file.
+
+        Le snapshot est republié à chaque mouvement de file : `mark_once` garantit
+        un seul envoi par ticket, par palier (prochain / proche) et par passage en
+        file — le compteur d'absences fait partie de la clé, si bien qu'un client
+        revenu après une absence est prévenu de nouveau. Ne lève jamais : une
+        notification manquée ne doit pas bloquer la file.
+        """
+        if not ticket_ids:
+            return
+        try:
+            from app.services.notification_service import NotificationService
+
+            rows = (await self.db.scalars(
+                select(Ticket).where(
+                    Ticket.id.in_(ticket_ids),
+                    Ticket.org_id == org_id,
+                    Ticket.status == TicketStatus.WAITING,
+                    Ticket.user_id.is_not(None),
+                )
+            )).all()
+            by_id = {ticket.id: ticket for ticket in rows}
+            service = NotificationService(self.db)
+            for index, ticket_id in enumerate(ticket_ids):
+                ticket = by_id.get(ticket_id)
+                if ticket is None:
+                    continue
+                position = index + 1
+                step = "next" if position == 1 else "near"
+                key = f"queue-front:{ticket_id}:{ticket.missed_count or 0}:{step}"
+                if not await mark_once(key, QUEUE_FRONT_TTL_SECONDS):
+                    continue
+                await service.notify_queue_front(ticket, position)
+        except Exception as exc:  # noqa: BLE001 — jamais bloquant
+            logger.error(f"Alerte de tête de file non envoyée ({org_id}): {exc}")
 
     # ══ ETA ════════════════════════════════════════════════════════════════════
 

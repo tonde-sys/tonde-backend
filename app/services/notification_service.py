@@ -18,6 +18,8 @@ Triggers (9 événements traduits via `notification_templates`) :
   - notify_ticket_done()      → in-app quand le service est terminé
   - notify_long_wait_alert()  → SMS si l'attente dépasse le seuil de la branch
   - notify_eta_milestone()    → push + in-app à 2h / 1h / 30min estimés
+  - notify_queue_front()      → push + in-app « vous êtes le prochain » /
+                                « votre tour approche » (tête de file)
 
 Chaque texte est choisi selon `user.language` (fr/en/rn, repli fr). Aucun message
 destiné au client n'est écrit ici : le catalogue est la source unique, ce qui
@@ -61,6 +63,7 @@ class NotificationService:
             "counter_name": ticket.counter_name or "",
             "seconds_left": 0,
             "wait_minutes": 0,
+            "people_ahead": 0,
             "reason": "",
             **extra,
         }
@@ -98,7 +101,7 @@ class NotificationService:
     async def _notify_in_app_and_push(
         self, event: str, ticket: Ticket, user: User, **extra
     ) -> None:
-        """Corps commun à absent / expired / cancelled / transferred."""
+        """Corps commun à absent / expired / cancelled / transferred / done / tête de file."""
         ctx = self._context(ticket, **extra)
         message = render(event, user.language, **ctx)
         title = title_for(event, user.language, **ctx)
@@ -156,18 +159,32 @@ class NotificationService:
             await self._notify_in_app_and_push("transferred", ticket, user)
 
     async def notify_ticket_done(self, ticket: Ticket) -> None:
-        """Service terminé : notification in-app seulement."""
+        """Service terminé : in-app et push silencieux (jamais de SMS).
+
+        Le push remplace, dans le tiroir du téléphone, la dernière alerte du
+        ticket (« appelé », « au guichet ») : sans lui, un client application
+        fermée garderait sous les yeux un appel déjà terminé.
+        """
+        user = await self._get_user(ticket.user_id)
+        if user:
+            await self._notify_in_app_and_push("done", ticket, user)
+
+    async def notify_queue_front(self, ticket: Ticket, position: int) -> None:
+        """Tête de file : « vous êtes le prochain » ou « votre tour approche ».
+
+        Push + in-app, jamais de SMS : ce rappel n'a pas de coût et doit
+        atteindre un client application fermée, au moment où il doit se
+        rapprocher du guichet.
+        """
         user = await self._get_user(ticket.user_id)
         if not user:
             return
-        ctx = self._context(ticket)
-        await self._save_notification(
-            org_id=ticket.org_id, user_id=user.id, ticket_id=ticket.id,
-            channel=NotificationChannel.IN_APP,
-            title=title_for("done", user.language, **ctx),
-            body=render("done", user.language, **ctx),
-            status=NotificationStatus.SENT,
-        )
+        if position <= 1:
+            await self._notify_in_app_and_push("next_in_line", ticket, user)
+        else:
+            await self._notify_in_app_and_push(
+                "turn_approaching", ticket, user, people_ahead=position - 1
+            )
 
     async def notify_long_wait_alert(
         self, ticket: Ticket, wait_minutes: int, threshold_minutes: int

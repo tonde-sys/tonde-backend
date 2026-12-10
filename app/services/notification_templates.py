@@ -35,6 +35,8 @@ EVENTS = (
     "done",
     "long_wait",
     "eta_milestone",
+    "next_in_line",
+    "turn_approaching",
 )
 
 # Chaque template est une chaîne `%`-formatable. Les placeholders sont volontai-
@@ -85,6 +87,17 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "en": "TONDE - About {minutes_left} min left for ticket {ticket_number}. Stay available.",
         "rn": "TONDE - Hari iminota {minutes_left} isigaye kuri itike yawe {ticket_number}. Beza hafi.",
     },
+    # Tete de file : push + in-app seulement (aucun SMS, aucun cout).
+    "next_in_line": {
+        "fr": "TONDE - Vous etes le prochain avec le ticket {ticket_number}. Restez pres des guichets.",
+        "en": "TONDE - You're next with ticket {ticket_number}. Stay close to the counters.",
+        "rn": "TONDE - Ni wewe ukurikira n'itike {ticket_number}. Guma hafi y'amadirishya.",
+    },
+    "turn_approaching": {
+        "fr": "TONDE - Votre tour approche : plus que {people_ahead} avant le ticket {ticket_number}. Rapprochez-vous des guichets.",
+        "en": "TONDE - Your turn is near: only {people_ahead} ahead of ticket {ticket_number}. Head to the counters.",
+        "rn": "TONDE - Hasigaye abantu {people_ahead} imbere y'itike {ticket_number}. Egera amadirishya.",
+    },
 }
 
 # Titres des notifications push / in-app. Ils ne sont pas des SMS, mais doivent
@@ -134,6 +147,16 @@ TITLES: dict[str, dict[str, str]] = {
         "fr": "Rappel - {ticket_number}",
         "en": "Reminder - {ticket_number}",
         "rn": "Kwibutsa - {ticket_number}",
+    },
+    "next_in_line": {
+        "fr": "Vous etes le prochain - {ticket_number}",
+        "en": "You're next - {ticket_number}",
+        "rn": "Ni wewe ukurikira - {ticket_number}",
+    },
+    "turn_approaching": {
+        "fr": "Votre tour approche - {ticket_number}",
+        "en": "Your turn is near - {ticket_number}",
+        "rn": "Uru rwawe ruregereje - {ticket_number}",
     },
 }
 
