@@ -11,9 +11,11 @@ Les tests actuels couvrent les méthodes synchrones et utilitaires du manager.
 import asyncio
 import pytest
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.websocket.queue_ws import QueueWebSocketManager
+from app.core.config import settings
+from app.websocket.queue_ws import QueueWebSocketManager, _send_to_connections
 from app.websocket.events import EventType
 
 
@@ -278,9 +280,60 @@ async def test_display_connections_are_removed_individually():
     manager = QueueWebSocketManager()
     display_a = AsyncMock()
     display_b = AsyncMock()
+    display_a.client = SimpleNamespace(host="10.0.0.1")
+    display_b.client = SimpleNamespace(host="10.0.0.2")
 
-    await manager.connect_display(display_a, "agency-1")
-    await manager.connect_display(display_b, "agency-1")
+    assert await manager.connect_display(display_a, "agency-1")
+    assert await manager.connect_display(display_b, "agency-1")
     manager.disconnect_display("agency-1", display_a)
 
     assert manager.display_connections_by_agency == {"agency-1": {display_b}}
+    assert manager.display_connection_ips == {display_b: "10.0.0.2"}
+
+
+@pytest.mark.asyncio
+async def test_display_connections_enforce_agency_and_ip_caps(monkeypatch):
+    """Les admissions concurrentes ne dépassent pas le plafond par agence/IP."""
+    manager = QueueWebSocketManager()
+    monkeypatch.setattr(settings, "WS_MAX_DISPLAY_CONNECTIONS_PER_AGENCY", 2)
+    monkeypatch.setattr(settings, "WS_MAX_DISPLAY_CONNECTIONS_PER_IP", 1)
+
+    first = AsyncMock()
+    first.client = SimpleNamespace(host="10.0.0.1")
+    same_ip = AsyncMock()
+    same_ip.client = SimpleNamespace(host="10.0.0.1")
+    other_ip = AsyncMock()
+    other_ip.client = SimpleNamespace(host="10.0.0.2")
+    fourth = AsyncMock()
+    fourth.client = SimpleNamespace(host="10.0.0.3")
+
+    assert await manager.connect_display(first, "agency-1")
+    assert not await manager.connect_display(same_ip, "agency-1")
+    assert await manager.connect_display(other_ip, "agency-1")
+    assert not await manager.connect_display(fourth, "agency-1")
+
+    manager.disconnect_display("agency-1", first)
+    assert await manager.connect_display(fourth, "agency-1")
+
+
+@pytest.mark.asyncio
+async def test_slow_websocket_send_times_out_and_is_reported(monkeypatch):
+    """Un socket bloqué n'empêche pas la diffusion aux autres connexions."""
+    monkeypatch.setattr(settings, "WS_SEND_TIMEOUT_SECONDS", 0.02)
+    slow = AsyncMock()
+    healthy = AsyncMock()
+    finished = asyncio.Event()
+
+    async def block_forever(_message):
+        await asyncio.Event().wait()
+
+    async def send_immediately(_message):
+        finished.set()
+
+    slow.send_text = block_forever
+    healthy.send_text = send_immediately
+
+    failures = await _send_to_connections([slow, healthy], "{}")
+
+    assert failures.keys() == {slow}
+    assert finished.is_set()

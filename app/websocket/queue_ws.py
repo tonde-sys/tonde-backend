@@ -23,6 +23,7 @@ import logging
 from typing import Dict, Set
 from fastapi import WebSocket
 
+from app.core.config import settings
 from app.websocket.events import (
     EventType, YourTurnEvent,
 )
@@ -93,9 +94,16 @@ async def _send_to_connections(
             websocket = connections[next_connection]
             next_connection += 1
             try:
-                await websocket.send_text(message)
-            except Exception as exc:  # noqa: BLE001 — isolate one broken client
+                await asyncio.wait_for(
+                    websocket.send_text(message),
+                    timeout=settings.WS_SEND_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 — isolate slow or broken clients
                 failures[websocket] = exc
+                try:
+                    await asyncio.wait_for(websocket.close(code=1011), timeout=0.25)
+                except Exception:  # noqa: BLE001 — socket may already be closed
+                    pass
 
     workers = min(len(connections), _MAX_CONCURRENT_WS_SENDS)
     if workers:
@@ -129,6 +137,9 @@ class QueueWebSocketManager:
         self.connections_by_agency: Dict[str, Set[WebSocket]] = {}
         # Écrans publics d'une agence → invalidations de l'affichage
         self.display_connections_by_agency: Dict[str, Set[WebSocket]] = {}
+        # Connexions écrans indexées par IP pour appliquer un plafond actif.
+        self.display_connection_ips: Dict[WebSocket, str] = {}
+        self._display_connection_lock = asyncio.Lock()
         # Guichetiers desktop (plusieurs écrans possibles)
         self.counter_connections: Dict[str, Set[WebSocket]] = {}
         # counter_id → agency_id : nécessaire pour router un événement de file
@@ -192,14 +203,32 @@ class QueueWebSocketManager:
             f"écrans={len(self.counter_connections[counter_id])}"
         )
 
-    async def connect_display(self, websocket: WebSocket, agency_id: str) -> None:
-        """Enregistre un écran public qui écoute les changements de son agence."""
-        await websocket.accept()
-        self.display_connections_by_agency.setdefault(agency_id, set()).add(websocket)
+    async def connect_display(self, websocket: WebSocket, agency_id: str) -> bool:
+        """Accepte un écran public sous les plafonds locaux d'agence et d'IP.
+
+        Les compteurs sont protégés contre les admissions concurrentes. Les
+        limites sont par worker ; le rate-limit Redis par minute complète cette
+        protection et s'applique entre toutes les instances.
+        """
+        ip = websocket.client.host if websocket.client else "unknown"
+        async with self._display_connection_lock:
+            connections = self.display_connections_by_agency.get(agency_id, set())
+            ip_count = sum(1 for peer_ip in self.display_connection_ips.values() if peer_ip == ip)
+            if (
+                len(connections) >= settings.WS_MAX_DISPLAY_CONNECTIONS_PER_AGENCY
+                or ip_count >= settings.WS_MAX_DISPLAY_CONNECTIONS_PER_IP
+            ):
+                return False
+
+            await websocket.accept()
+            self.display_connections_by_agency.setdefault(agency_id, set()).add(websocket)
+            self.display_connection_ips[websocket] = ip
+
         logger.info(
             f"WS écran connecté — agency={agency_id} | "
             f"écrans={len(self.display_connections_by_agency[agency_id])}"
         )
+        return True
 
     def disconnect_client(
         self, ticket_id: str, agency_id: str, websocket: WebSocket | None = None
@@ -268,6 +297,7 @@ class QueueWebSocketManager:
     def disconnect_display(self, agency_id: str, websocket: WebSocket) -> None:
         """Retire une connexion d'écran sans affecter les autres écrans."""
         connections = self.display_connections_by_agency.get(agency_id)
+        self.display_connection_ips.pop(websocket, None)
         if connections is None:
             return
         connections.discard(websocket)
@@ -379,6 +409,8 @@ class QueueWebSocketManager:
             logger.warning(f"Échec envoi WS écran agency={agency_id} : {error}")
 
         connections.difference_update(dead)
+        for websocket in dead:
+            self.display_connection_ips.pop(websocket, None)
         if not connections and self.display_connections_by_agency.get(agency_id) is connections:
             self.display_connections_by_agency.pop(agency_id, None)
 
