@@ -180,6 +180,13 @@ class Settings(BaseSettings):
     # Attention : une salle d'attente dont tous les clients partagent le Wi-Fi (même IP
     # publique) peut atteindre cette limite — à relever si besoin.
     WS_CONNECT_LIMIT_PER_MINUTE: int = 10
+    # Capacité des écrans publics actuellement connectés, par processus API.
+    # Le rate-limit Redis reste partagé entre instances; ces plafonds bornent
+    # également la mémoire et le fan-out de chaque worker.
+    WS_MAX_DISPLAY_CONNECTIONS_PER_AGENCY: int = 40
+    WS_MAX_DISPLAY_CONNECTIONS_PER_IP: int = 10
+    # Un client lent ne doit pas bloquer le listener Redis et les autres WS.
+    WS_SEND_TIMEOUT_SECONDS: float = 2.0
 
     # ── CORS ──────────────────────────────────────────────────
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
@@ -364,6 +371,12 @@ class Settings(BaseSettings):
                 "GRACE_PERIOD_SECONDS doit être strictement inférieur à "
                 "ABSENT_TIMEOUT_SECONDS (sinon la grâce n'a aucun effet)"
             )
+        if self.WS_MAX_DISPLAY_CONNECTIONS_PER_AGENCY < 1:
+            raise ValueError("WS_MAX_DISPLAY_CONNECTIONS_PER_AGENCY doit être ≥ 1")
+        if self.WS_MAX_DISPLAY_CONNECTIONS_PER_IP < 1:
+            raise ValueError("WS_MAX_DISPLAY_CONNECTIONS_PER_IP doit être ≥ 1")
+        if self.WS_SEND_TIMEOUT_SECONDS <= 0:
+            raise ValueError("WS_SEND_TIMEOUT_SECONDS doit être strictement positif")
         return self
 
     model_config = ConfigDict(

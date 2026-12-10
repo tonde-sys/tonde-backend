@@ -99,7 +99,9 @@ async def branch_display_websocket(websocket: WebSocket, branch_id: str) -> None
         await websocket.close(code=4029, reason="Trop de connexions")
         return
 
-    await ws_manager.connect_display(websocket, branch_id)
+    if not await ws_manager.connect_display(websocket, branch_id):
+        await websocket.close(code=4029, reason="Limite d’écrans atteinte")
+        return
 
     async def send_snapshot() -> None:
         async with AsyncSessionLocal() as session:
