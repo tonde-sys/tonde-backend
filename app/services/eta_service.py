@@ -7,6 +7,7 @@ operational queue projection and can be rebuilt by the existing Queue Engine.
 """
 from __future__ import annotations
 
+import logging
 import math
 import statistics
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from app.models.counter import Counter
 from app.models.eta import EtaCounterProfile, EtaObservation, EtaPrediction, EtaServiceProfile
 from app.models.queue_log import QueueLog, QueueLogAction
 from app.models.ticket import PRIORITY_SCORES, Ticket, TicketStatus
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -326,43 +329,83 @@ class EtaEstimator:
         return results
 
     async def persist_due_forecasts(self, *, limit: int = 200) -> int:
-        """Persiste les prévisions dont la minute estimée a changé (lot 4).
+        """Persiste les prévisions des services qui ont des clients en attente (lot 4).
 
         Appelée par le scheduler, jamais par un GET : la lecture calcule en
         mémoire et ne touche plus à la base. La déduplication de
         `_persist_forecasts` évite d'insérer une ligne quand la minute, la
         confiance et le niveau de profil sont inchangés depuis moins de 60 s.
+
+        - **Un service, une transaction.** `_persist_forecasts` verrouille la
+          ligne `services` pour numéroter les versions. Tout traiter puis
+          valider une seule fois gardait jusqu'à 200 services verrouillés
+          pendant tous les calculs : une prise de ticket ou un appel attendait
+          la fin de la tâche entière. Désormais chaque verrou est relâché dès
+          que son service est enregistré.
+        - **Les plus anciens d'abord.** Les services sont pris par ordre de
+          dernière prévision enregistrée (jamais prévus en tête) : au-delà de
+          `limit` services actifs, ceux du tour suivant sont ceux qui
+          attendent depuis le plus longtemps. Aucun n'est oublié.
+        - Une panne sur un service est annulée (`rollback`) et n'empêche pas
+          les suivants : une prévision n'est jamais critique.
         """
-        services = (await self.db.execute(
-            select(Service)
+        last_forecast = (
+            select(
+                EtaPrediction.service_id.label("service_id"),
+                func.max(EtaPrediction.calculated_at).label("last_at"),
+            )
+            .group_by(EtaPrediction.service_id)
+            .subquery()
+        )
+        due = (
+            select(Service.id, last_forecast.c.last_at)
             .join(Ticket, Ticket.service_id == Service.id)
+            .outerjoin(last_forecast, last_forecast.c.service_id == Service.id)
             .where(
                 Ticket.status == TicketStatus.WAITING,
                 Service.org_id.is_not(None),
             )
             .distinct()
+            .order_by(last_forecast.c.last_at.asc().nulls_first(), Service.id)
             .limit(limit)
-        )).scalars().all()
-        if not services:
+        )
+        service_ids = [row[0] for row in (await self.db.execute(due)).all()]
+        # On a fini de lire : la transaction implicite de la sélection ne doit
+        # pas rester ouverte pendant les calculs.
+        await self.db.commit()
+        if not service_ids:
             return 0
+
         # Le compteur est restreint aux services traités : un INSERT concurrent
         # d'une autre organisation ne doit pas être attribué à cette tâche.
-        service_ids = [service.id for service in services]
         before = (await self.db.execute(
             select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
         )).scalar() or 0
-        try:
-            await self.estimate_many(list(services), persist_forecasts=True)
-        except Exception:
-            # Une prévision partiellement calculée ne doit jamais laisser une
-            # transaction ouverte : les services suivants n'ont pas été traités.
-            await self.db.rollback()
-            raise
         await self.db.commit()
+
+        for service_id in service_ids:
+            try:
+                service = (await self.db.execute(
+                    select(Service)
+                    .where(Service.id == service_id)
+                    .execution_options(populate_existing=True)
+                )).scalar_one_or_none()
+                if service is None:
+                    await self.db.commit()
+                    continue
+                await self.estimate_many([service], persist_forecasts=True)
+                await self.db.commit()
+            except Exception as exc:  # noqa: BLE001 — une prévision n'est jamais critique
+                # Une prévision partielle ne laisse jamais de transaction (ni de
+                # verrou) ouverte ; les services suivants sont traités quand même.
+                await self.db.rollback()
+                logger.warning(f"Prévision non enregistrée (service={service_id}) : {exc}")
+
         after = (await self.db.execute(
             select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
         )).scalar() or 0
-        return after - before
+        await self.db.commit()
+        return max(0, after - before)
 
     async def _load_recent_samples(
         self, org_ids: set[str], service_ids: list[str]

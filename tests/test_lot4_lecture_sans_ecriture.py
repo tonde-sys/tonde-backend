@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import event, select
 
+from app.models.branch import Service
 from app.models.counter import Counter
 from app.models.eta import EtaPrediction
 from app.models.ticket import TicketStatus
@@ -260,7 +261,7 @@ async def test_scheduler_persiste_les_previsions_en_tache_de_fond(db_session):
 
 @pytest.mark.asyncio
 async def test_persistance_rollback_si_calcul_interrompu(db_session, file_lisible):
-    """Une estimation partiellement calculée ne laisse pas de transaction ouverte."""
+    """Une estimation interrompue est annulée et n'arrête pas la tâche de fond."""
     _org, agency, service, _counter = await _world(db_session)
     await TicketService(db_session).create_ticket(
         CreateTicketRequest(agency_id=agency.id, service_id=service.id),
@@ -273,7 +274,86 @@ async def test_persistance_rollback_si_calcul_interrompu(db_session, file_lisibl
 
     with patch.object(EtaEstimator, "estimate_many",
                       new_callable=AsyncMock, side_effect=RuntimeError("panne")):
-        with pytest.raises(RuntimeError):
-            await estimator.persist_due_forecasts()
+        inserted = await estimator.persist_due_forecasts()
 
+    rollback.assert_awaited_once()
+    assert inserted == 0
+
+
+# ══ Tâche de fond : un verrou à la fois, aucun service oublié ═══════════════
+
+async def _two_waiting_services(db):
+    org, agency, first, _counter = await _world(db)
+    second = Service(
+        org_id=org.id, branch_id=agency.id, name="Retrait", ticket_prefix="B",
+        avg_duration_minutes=5,
+    )
+    db.add(second)
+    await db.commit()
+    services = [first, second]
+    for index, service in enumerate(services):
+        await TicketService(db).create_ticket(
+            CreateTicketRequest(agency_id=agency.id, service_id=service.id),
+            f"client-rotation-{index}",
+            None,
+        )
+    for prediction in (await db.execute(select(EtaPrediction))).scalars().all():
+        await db.delete(prediction)
+    await db.commit()
+    return services
+
+
+@pytest.mark.asyncio
+async def test_chaque_service_est_valide_avant_le_suivant(db_session, file_lisible):
+    """Le verrou d'un service est relâché avant de calculer le suivant."""
+    await _two_waiting_services(db_session)
+    journal: list[str] = []
+    real_commit = db_session.commit
+
+    async def commit():
+        journal.append("commit")
+        await real_commit()
+
+    async def estimate(self, services, **kwargs):
+        journal.append(f"calcul:{len(services)}")
+        return {}
+
+    db_session.commit = commit
+    with patch.object(EtaEstimator, "estimate_many", estimate):
+        await EtaEstimator(db_session).persist_due_forecasts()
+
+    calculs = [index for index, step in enumerate(journal) if step.startswith("calcul")]
+    assert [journal[index] for index in calculs] == ["calcul:1", "calcul:1"]
+    assert journal[calculs[0] + 1] == "commit", "validé avant le service suivant"
+    assert journal[calculs[1] + 1] == "commit"
+
+
+@pytest.mark.asyncio
+async def test_aucun_service_n_est_oublie_au_dela_de_la_limite(db_session, file_lisible):
+    """Avec plus de services actifs que la limite, le tour suivant prend les autres."""
+    services = await _two_waiting_services(db_session)
+    estimator = EtaEstimator(db_session)
+
+    await estimator.persist_due_forecasts(limit=1)
+    await estimator.persist_due_forecasts(limit=1)
+
+    served = {
+        prediction.service_id
+        for prediction in (await db_session.execute(select(EtaPrediction))).scalars().all()
+    }
+    assert served == {service.id for service in services}
+
+
+@pytest.mark.asyncio
+async def test_une_panne_sur_un_service_n_arrete_pas_les_autres(db_session, file_lisible):
+    await _two_waiting_services(db_session)
+    estimator = EtaEstimator(db_session)
+    rollback = AsyncMock()
+    db_session.rollback = rollback
+
+    with patch.object(EtaEstimator, "estimate_many", new_callable=AsyncMock,
+                      side_effect=[RuntimeError("panne"), {}]) as estimate:
+        await estimator.persist_due_forecasts()
+
+    assert estimate.await_count == 2
     rollback.assert_awaited_once()
