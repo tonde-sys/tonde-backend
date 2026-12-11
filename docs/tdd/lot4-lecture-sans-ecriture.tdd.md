@@ -33,7 +33,7 @@ Document source : `docs/CHARLE-TACHES.md` §4 lot 4 et `docs/BACKLOG-BACKEND-202
 
 ## Décision de conception
 
-`eta_version` sur GET est désormais le timestamp ms issu de `ServiceQueueEstimate.version`, cohérent avec les routes publiques déjà livrées (`0a60957`, `aed8f44`). Auparavant, il s'agissait du numéro de séquence incrémental de `EtaPrediction`. Le repli sur la ligne persistée reste en place pour les tickets non-WAITING. Ce changement de sémantique doit être signalé dans la description de PR.
+`eta_version` sur GET **garde sa sémantique historique** : numéro de séquence issu de `EtaPrediction`. La revue de code avait signalé (M1) que le timestamp ms de `ServiceQueueEstimate.version`, cohérent avec les routes publiques/WebSocket, casserait la comparaison de ce champ entre deux lectures mobiles. Ce risque a été écarté : seuls `estimated_wait_confidence` et `eta_calculated_at` viennent du calcul en mémoire. Le test `::test_metadata_viennent_du_calcul_en_memoire` vérifie explicitement que `eta_version` reste la séquence persistée.
 
 ## Limites de vérification
 

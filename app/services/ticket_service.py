@@ -3333,20 +3333,19 @@ class TicketService:
     ) -> None:
         """Attache les métadonnées de la prévision calculée pour cette lecture.
 
-        Lot 4 : la source est le `ServiceQueueEstimate` en mémoire, pas la dernière
-        ligne `EtaPrediction`. Sur un GET, lire la table renverrait la version
-        écrite à la création ou par le snapshot temps réel — donc une confiance et
-        un horodatage qui ne décriraient pas la valeur `estimated_wait_minutes`
-        effectivement renvoyée au client.
+        Lot 4 : la confiance et l'horodatage viennent du `ServiceQueueEstimate`
+        en mémoire, sinon ils décriraient une prévision périmée et non la valeur
+        `estimated_wait_minutes` effectivement renvoyée au client.
+
+        `eta_version` garde sa sémantique historique de numéro de séquence issu
+        de `EtaPrediction` : le mobile compare ce champ entre deux lectures,
+        et un timestamp ms (utilisé côté WebSocket/public) casserait cette
+        comparaison. On ne surcharge donc pas ce champ avec `estimate.version`.
         """
         if estimate is not None and ticket.id in estimate.ticket_details:
             detail = estimate.ticket_details[ticket.id]
             response.estimated_wait_confidence = detail.confidence
             response.eta_calculated_at = estimate.calculated_at
-            # `version` est un timestamp ms en mémoire (cohérent avec les routes
-            # publiques), contre un numéro de séquence pour la ligne persistée.
-            response.eta_version = estimate.version
-            return
         if not ticket.org_id:
             return
         prediction = (await self.db.execute(
@@ -3362,8 +3361,6 @@ class TicketService:
         )).scalar_one_or_none()
         if prediction is None:
             return
-        response.estimated_wait_confidence = prediction.confidence
-        response.eta_calculated_at = prediction.calculated_at
         response.eta_version = prediction.version
 
     async def _count_waiting_in_db(self, service_id: str) -> int:

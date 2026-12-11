@@ -204,7 +204,7 @@ async def test_absence_de_capacite_donne_null_pas_zero(
 async def test_metadata_viennent_du_calcul_en_memoire(
     db_session, ticket_service, file_lisible
 ):
-    """Sur GET, les métadonnées décrivent la prévision calculée, pas une vieille ligne."""
+    """Sur GET, confiance et horodatage viennent du calcul, version de la séquence."""
     _org, _agency, service, _counter = await _world(db_session)
     ticket = await ticket_service.create_ticket(
         CreateTicketRequest(
@@ -213,16 +213,17 @@ async def test_metadata_viennent_du_calcul_en_memoire(
         "client-lot4",
         None,
     )
-    # On supprime toute prévision persistée : les métadonnées doivent quand même
-    # être renseignées par le calcul en mémoire.
-    for prediction in (await db_session.execute(select(EtaPrediction))).scalars().all():
-        await db_session.delete(prediction)
-    await db_session.commit()
+    predictions = (await db_session.execute(
+        select(EtaPrediction).where(EtaPrediction.ticket_id == ticket.id)
+    )).scalars().all()
+    version_persistee = predictions[-1].version
 
     vue = await ticket_service.get_ticket(ticket.id, _client())
     assert vue.estimated_wait_confidence is not None
     assert vue.eta_calculated_at is not None
-    assert isinstance(vue.eta_version, int)
+    assert vue.eta_version == version_persistee, (
+        "eta_version reste une séquence persistée : le mobile la compare entre deux GET"
+    )
 
 
 @pytest.mark.asyncio
