@@ -31,6 +31,7 @@ from app.core.redis import (
     claim_due_deadlines,
     mark_once,
 )
+from app.services.eta_service import EtaEstimator
 from app.services.outbox import OutboxService
 from app.services.qape_recovery import claim_expired, reconcile_one
 import uuid
@@ -131,7 +132,7 @@ class QueueScheduler:
         now_ts = now_ts if now_ts is not None else time.time()
         self.last_run_at = now_ts
         stats = {"warnings": 0, "absent": 0, "expired": 0, "alerts": 0,
-                 "eta_milestones": 0, "repaired": 0, "published": 0}
+                 "eta_milestones": 0, "forecasts": 0, "repaired": 0, "published": 0}
 
         # PostgreSQL leasing (SKIP LOCKED) works even when Redis is unavailable.
         # Separate sessions ensure a claim is durable before any Redis call.
@@ -184,6 +185,15 @@ class QueueScheduler:
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"Scheduler : maintenance échouée : {exc}", exc_info=True)
 
+        # Persistance des prévisions ETA (lot 4) : écriture séparée de la lecture.
+        # Après la maintenance, pour ne jamais retarder les transitions métier
+        # (absence, expiration) si un calcul de prévision s'allonge.
+        if await mark_once("forecasts", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):
+            try:
+                async with self._session_factory() as forecast_session:
+                    stats["forecasts"] = await EtaEstimator(forecast_session).persist_due_forecasts()
+            except Exception as exc:  # noqa: BLE001 — une prévision n'est jamais critique
+                logger.warning(f"Scheduler : persistance des prévisions échouée : {exc}")
 
         return stats
 
