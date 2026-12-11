@@ -325,6 +325,33 @@ class EtaEstimator:
                 await self._persist_forecasts(target, waiting_by_service.get(service_id, []), result)
         return results
 
+    async def persist_due_forecasts(self, *, limit: int = 200) -> int:
+        """Persiste les prévisions dont la minute estimée a changé (lot 4).
+
+        Appelée par le scheduler, jamais par un GET : la lecture calcule en
+        mémoire et ne touche plus à la base. La déduplication de
+        `_persist_forecasts` évite d'insérer une ligne quand la minute, la
+        confiance et le niveau de profil sont inchangés depuis moins de 60 s —
+        donc un passage juste après une mutation de file n'écrit rien de plus.
+        """
+        services = (await self.db.execute(
+            select(Service)
+            .join(Ticket, Ticket.service_id == Service.id)
+            .where(
+                Ticket.status == TicketStatus.WAITING,
+                Service.org_id.is_not(None),
+            )
+            .distinct()
+            .limit(limit)
+        )).scalars().all()
+        if not services:
+            return 0
+        before = (await self.db.execute(select(func.count(EtaPrediction.id)))).scalar() or 0
+        await self.estimate_many(list(services), persist_forecasts=True)
+        await self.db.commit()
+        after = (await self.db.execute(select(func.count(EtaPrediction.id)))).scalar() or 0
+        return after - before
+
     async def _load_recent_samples(
         self, org_ids: set[str], service_ids: list[str]
     ) -> tuple[dict[str, list[int]], dict[tuple[str, str], list[int]]]:

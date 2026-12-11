@@ -31,6 +31,7 @@ from app.core.redis import (
     claim_due_deadlines,
     mark_once,
 )
+from app.services.eta_service import EtaEstimator
 from app.services.outbox import OutboxService
 from app.services.qape_recovery import claim_expired, reconcile_one
 import uuid
@@ -131,7 +132,7 @@ class QueueScheduler:
         now_ts = now_ts if now_ts is not None else time.time()
         self.last_run_at = now_ts
         stats = {"warnings": 0, "absent": 0, "expired": 0, "alerts": 0,
-                 "eta_milestones": 0, "repaired": 0, "published": 0}
+                 "eta_milestones": 0, "forecasts": 0, "repaired": 0, "published": 0}
 
         # PostgreSQL leasing (SKIP LOCKED) works even when Redis is unavailable.
         # Separate sessions ensure a claim is durable before any Redis call.
@@ -155,6 +156,16 @@ class QueueScheduler:
         for org_id, ticket_id in await claim_due_deadlines(DEADLINE_ABSENT, now_ts):
             if await self._safely(org_id, ticket_id, "absence automatique", "auto_mark_absent"):
                 stats["absent"] += 1
+
+        # Persistance des prévisions ETA (lot 4) : écriture séparée de la lecture.
+        # Marqueur dédié pour ne pas voler le créneau de la maintenance, et une
+        # seule instance par intervalle comme pour toute tâche de fond.
+        if await mark_once("forecasts", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):
+            try:
+                async with self._session_factory() as forecast_session:
+                    stats["forecasts"] = await EtaEstimator(forecast_session).persist_due_forecasts()
+            except Exception as exc:  # noqa: BLE001 — une prévision n'est jamais critique
+                logger.warning(f"Scheduler : persistance des prévisions échouée : {exc}")
 
         # Maintenance : une seule instance par intervalle (marqueur SET NX)
         if await mark_once("maintenance", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):

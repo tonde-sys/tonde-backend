@@ -23,6 +23,7 @@ from app.models.ticket import TicketStatus
 from app.models.user import User, UserRole
 from app.schemas.ticket import CreateTicketRequest
 from app.services.eta_service import EtaEstimator
+from app.services.queue_scheduler import QueueScheduler
 from app.services.ticket_service import TicketService
 from tests.test_ticket_service import (
     _create_test_agency,
@@ -194,3 +195,35 @@ async def test_metadata_viennent_du_calcul_en_memoire(
     assert vue.estimated_wait_confidence is not None
     assert vue.eta_calculated_at is not None
     assert isinstance(vue.eta_version, int)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_persiste_les_previsions_en_tache_de_fond(db_session):
+    """La persistance déplacée du GET est exécutée par une tâche de fond dédiée."""
+    _org, _agency, service, _counter = await _world(db_session)
+    ticket = await TicketService(db_session).create_ticket(
+        CreateTicketRequest(agency_id=_agency.id, service_id=service.id),
+        "client-lot4",
+        None,
+    )
+    for prediction in (await db_session.execute(select(EtaPrediction))).scalars().all():
+        await db_session.delete(prediction)
+    await db_session.commit()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def factory():
+        # On partage la session de la fixture : la fermer rendrait les objets
+        # inutilisables pour les assertions qui suivent le run_once.
+        yield db_session
+
+    with patch("app.services.queue_scheduler.claim_due_deadlines", new_callable=AsyncMock, return_value=[]), \
+         patch("app.services.queue_scheduler.mark_once", new_callable=AsyncMock, return_value=True):
+        scheduler = QueueScheduler(session_factory=factory)
+        await scheduler.run_once()
+
+    predictions = (await db_session.execute(
+        select(EtaPrediction).where(EtaPrediction.ticket_id == ticket.id)
+    )).scalars().all()
+    assert len(predictions) == 1, "la tâche de fond a persisté la prévision"
