@@ -192,6 +192,37 @@ class QueueListResponse(BaseModel):
     generated_at: datetime
 
 
+class HeldTicketEntry(BaseModel):
+    """
+    Un ticket « en suspens » d'une agence : client absent ou service interrompu.
+
+    C'est la même liste pour tous les guichets de l'agence. Avant elle, chaque
+    poste ne voyait que les absents qu'IL avait déclarés, lus dans son cache
+    local : une reprise faite depuis le téléphone, une absence automatique ou
+    l'action d'un collègue n'y apparaissaient jamais.
+    """
+    ticket_id: str
+    number: str
+    status: str                                  # absent | incomplete
+    priority: str
+    service_id: str
+    service_name: Optional[str] = None
+    counter_name: Optional[str] = None           # Guichet qui l'avait appelé
+    missed_count: int = 0
+    max_missed_count: int
+    recovery_expires_at: Optional[datetime] = None
+    recovery_allowed: bool                       # Reprise encore possible
+    held_since: Optional[datetime] = None        # Début de l'absence / interruption
+    created_at: datetime
+
+
+class HeldTicketsResponse(BaseModel):
+    """Tickets en suspens d'une agence, du plus récent au plus ancien."""
+    agency_id: str
+    entries: list[HeldTicketEntry]
+    generated_at: datetime
+
+
 class QueueUpdateEvent(BaseModel):
     """Structure des messages WebSocket envoyés au client mobile."""
     type: str                     # "queue_update", "your_turn", "absent_warning"

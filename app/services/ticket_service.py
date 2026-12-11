@@ -75,6 +75,8 @@ from app.models.ticket import (
 from app.models.user import User, UserRole
 from app.schemas.ticket import (
     CreateTicketRequest,
+    HeldTicketEntry,
+    HeldTicketsResponse,
     QueueEntry,
     QueueListResponse,
     TicketHistoryResponse,
@@ -1203,6 +1205,91 @@ class TicketService:
             entries=entries,
             generated_at=now,
         )
+
+    #: Au-delà, un ticket en suspens n'a plus rien à faire sur l'écran du
+    #: guichet : il date d'une autre journée de travail.
+    HELD_TICKETS_MAX_AGE = timedelta(hours=24)
+
+    async def list_held_tickets(self, agency_id: str, actor: User) -> HeldTicketsResponse:
+        """
+        Tickets en suspens d'une agence : ABSENT et INCOMPLETE.
+
+        Une seule vérité pour tous les guichets. Chaque poste affichait jusque-là
+        sa propre liste, tirée de son cache local : le client qui reprenait sa
+        place depuis son téléphone restait « absent » au guichet, et un agent
+        pouvait tenter de remettre en file un ticket déjà revenu.
+
+        Même périmètre que `list_queue` : un agent ou un superviseur ne voit que
+        ses agences d'affectation.
+        """
+        if ROLE_RANK[actor.role] < ROLE_RANK[UserRole.AGENT]:
+            raise forbidden("Réservé au personnel d'agence", code="STAFF_ONLY")
+
+        branch = await self._get_agency(agency_id, actor.org_id)
+        if actor.role not in ORG_WIDE_ROLES:
+            if branch.id not in await get_staff_branch_ids(self.db, actor):
+                raise forbidden(
+                    "Vous n'êtes pas affecté à cette agence", code="BRANCH_FORBIDDEN"
+                )
+
+        now = datetime.now(timezone.utc)
+        rows = (
+            await self.db.execute(
+                select(Ticket).where(
+                    Ticket.org_id == branch.org_id,
+                    Ticket.agency_id == branch.id,
+                    Ticket.status.in_([TicketStatus.ABSENT, TicketStatus.INCOMPLETE]),
+                    Ticket.created_at >= now - self.HELD_TICKETS_MAX_AGE,
+                )
+            )
+        ).scalars().all()
+
+        service_names: dict[str, str] = {}
+        service_ids = {ticket.service_id for ticket in rows}
+        if service_ids:
+            service_names = {
+                row.id: row.name
+                for row in (
+                    await self.db.execute(
+                        select(Service.id, Service.name).where(Service.id.in_(service_ids))
+                    )
+                ).all()
+            }
+
+        entries: list[HeldTicketEntry] = []
+        for ticket in rows:
+            missed = ticket.missed_count or 0
+            if ticket.status == TicketStatus.ABSENT:
+                deadline = self._recovery_deadline(ticket)
+                allowed = (
+                    missed < settings.MAX_MISSED_COUNT
+                    and (deadline is None or now < deadline)
+                )
+                since = ticket.last_missed_at or ticket.called_at
+            else:
+                deadline = None
+                allowed = True
+                since = ticket.served_at or ticket.called_at
+            entries.append(HeldTicketEntry(
+                ticket_id=ticket.id,
+                number=ticket.number,
+                status=ticket.status.value,
+                priority=ticket.priority.value,
+                service_id=ticket.service_id,
+                service_name=service_names.get(ticket.service_id),
+                counter_name=ticket.counter_name,
+                missed_count=missed,
+                max_missed_count=settings.MAX_MISSED_COUNT,
+                recovery_expires_at=deadline,
+                recovery_allowed=allowed,
+                held_since=since,
+                created_at=ticket.created_at,
+            ))
+
+        entries.sort(
+            key=lambda e: as_utc(e.held_since or e.created_at), reverse=True
+        )
+        return HeldTicketsResponse(agency_id=branch.id, entries=entries, generated_at=now)
 
     @staticmethod
     def _queue_entry(ticket: Ticket, *, position: int, now: datetime) -> QueueEntry:

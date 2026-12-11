@@ -29,6 +29,7 @@ from app.schemas.ticket import (
     ClaimTicketRequest,
     CloseTicketRequest,
     CreateTicketRequest,
+    HeldTicketsResponse,
     QueueListResponse,
     SetPriorityRequest,
     TransferTicketRequest,
@@ -158,6 +159,27 @@ async def list_queue(
     """
     service = TicketService(db)
     return await service.list_queue(agency_id, service_id, current_user)
+
+
+@router.get(
+    "/held",
+    summary="Tickets en suspens d'une agence (staff)",
+    response_model=HeldTicketsResponse,
+)
+async def list_held_tickets(
+    agency_id: str = Query(..., description="Branch dont on liste les tickets en suspens"),
+    current_user: User = Depends(get_current_agent),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Clients absents et services interrompus de l'agence, pour TOUS les guichets.
+
+    Le poste guichet affiche cette liste dans son panneau « En suspens » et la
+    relit à chaque événement `counter_queue_changed` : une reprise faite par le
+    client depuis son téléphone, une absence automatique ou l'action d'un
+    collègue y apparaissent dans la seconde.
+    """
+    return await TicketService(db).list_held_tickets(agency_id, current_user)
 
 
 @router.get("/qr/{qr_token}", summary="Valider un QR code de ticket")
