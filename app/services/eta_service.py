@@ -346,10 +346,17 @@ class EtaEstimator:
         )).scalars().all()
         if not services:
             return 0
-        before = (await self.db.execute(select(func.count(EtaPrediction.id)))).scalar() or 0
+        # Le compteur est restreint aux services traités : un INSERT concurrent
+        # d'une autre organisation ne doit pas être attribué à cette tâche.
+        service_ids = [service.id for service in services]
+        before = (await self.db.execute(
+            select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
+        )).scalar() or 0
         await self.estimate_many(list(services), persist_forecasts=True)
         await self.db.commit()
-        after = (await self.db.execute(select(func.count(EtaPrediction.id)))).scalar() or 0
+        after = (await self.db.execute(
+            select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
+        )).scalar() or 0
         return after - before
 
     async def _load_recent_samples(
