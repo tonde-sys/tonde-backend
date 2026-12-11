@@ -2805,11 +2805,18 @@ class TicketService:
         service: Service | None,
         *,
         persist_forecast: bool = False,
-    ) -> int | None:
+        return_estimate: bool = False,
+    ) -> int | None | ServiceQueueEstimate:
         """Prévoit l'attente restante à partir de l'état opérationnel courant.
 
         Une absence de capacité opérationnelle ou une erreur temporaire de calcul
         renvoie `None` : la position seule ne décrit pas la capacité disponible.
+
+        Le calcul reste toujours en mémoire ici. `persist_forecast` n'est plus
+        utilisé par le chemin de lecture : la persistance est une écriture
+        séparée, déclenchée par les mutations de file (`_publish_queue_snapshot`).
+        `return_estimate` permet au reader de récupérer les métadonnées de la
+        prévision calculée sans relire une ligne `EtaPrediction` périmée.
         """
         if ticket.status != TicketStatus.WAITING or service is None:
             return ticket.estimated_wait_minutes or 0
@@ -2818,6 +2825,8 @@ class TicketService:
                 [service], persist_forecasts=persist_forecast
             )).get(service.id)
             if estimate is not None:
+                if return_estimate:
+                    return estimate
                 return estimate.ticket_minutes.get(ticket.id)
         except Exception as exc:  # noqa: BLE001 — ETA ne doit jamais casser le ticket
             logger.warning(
@@ -3265,6 +3274,7 @@ class TicketService:
         position = 0
         total = 0
         eta = ticket.estimated_wait_minutes
+        estimate: ServiceQueueEstimate | None = None
         service = await self._get_service_row(ticket.service_id, ticket.org_id)
 
         if ticket.status == TicketStatus.WAITING:
@@ -3280,11 +3290,14 @@ class TicketService:
                     )
                     logger.warning(f"Ticket {ticket.number} absent de Redis : remis en file (auto-réparation)")
                 total = await get_queue_size(ticket.org_id, ticket.agency_id, ticket.service_id)
-                eta = await self.estimate_ticket_wait_minutes(
-                    ticket,
-                    service,
-                    persist_forecast=True,
+                result = await self.estimate_ticket_wait_minutes(
+                    ticket, service, return_estimate=True
                 )
+                if isinstance(result, ServiceQueueEstimate):
+                    estimate = result
+                    eta = result.ticket_minutes.get(ticket.id)
+                else:
+                    eta = result
             except Exception as exc:  # noqa: BLE001 — Redis ne doit jamais casser une lecture
                 logger.warning(
                     f"File indisponible pour {ticket.number} ({exc}) : position inconnue, "
@@ -3292,17 +3305,19 @@ class TicketService:
                 )
                 position = 0
                 total = await self._count_waiting_in_db(ticket.service_id)
-                eta = await self.estimate_ticket_wait_minutes(
-                    ticket, service,
-                    persist_forecast=True,
+                result = await self.estimate_ticket_wait_minutes(
+                    ticket, service, return_estimate=True
                 )
+                if isinstance(result, ServiceQueueEstimate):
+                    estimate = result
+                    eta = result.ticket_minutes.get(ticket.id)
+                else:
+                    eta = result
 
         response = self._to_response(ticket, position=max(0, position), total=total, eta=eta)
-        # AWTE : les prévisions sont persistées pendant la lecture ; on commit
-        # pour que les versions ETA soient visibles par les autres sessions.
-        if ticket.status == TicketStatus.WAITING:
-            await self.db.commit()
-        await self._fill_eta_metadata(response, ticket)
+        # Lot 4 : la lecture ne persiste plus rien. Les métadonnées ETA viennent
+        # du calcul en mémoire, sinon elles décriraient une prévision périmée.
+        await self._fill_eta_metadata(response, ticket, estimate)
         # Signature à 3 arguments introduite par AWTE (org_id requis pour
         # l'isolation multi-tenant des noms d'affichage).
         await self._fill_context_names(response, ticket.service_id, ticket.org_id)
@@ -3310,8 +3325,28 @@ class TicketService:
         await self._fill_client_identity(response, ticket.user_id)
         return response
 
-    async def _fill_eta_metadata(self, response: TicketResponse, ticket: Ticket) -> None:
-        """Attach current forecast metadata from the tenant-scoped projection."""
+    async def _fill_eta_metadata(
+        self,
+        response: TicketResponse,
+        ticket: Ticket,
+        estimate: ServiceQueueEstimate | None = None,
+    ) -> None:
+        """Attache les métadonnées de la prévision calculée pour cette lecture.
+
+        Lot 4 : la source est le `ServiceQueueEstimate` en mémoire, pas la dernière
+        ligne `EtaPrediction`. Sur un GET, lire la table renverrait la version
+        écrite à la création ou par le snapshot temps réel — donc une confiance et
+        un horodatage qui ne décriraient pas la valeur `estimated_wait_minutes`
+        effectivement renvoyée au client.
+        """
+        if estimate is not None and ticket.id in estimate.ticket_details:
+            detail = estimate.ticket_details[ticket.id]
+            response.estimated_wait_confidence = detail.confidence
+            response.eta_calculated_at = estimate.calculated_at
+            # `version` est un timestamp ms en mémoire (cohérent avec les routes
+            # publiques), contre un numéro de séquence pour la ligne persistée.
+            response.eta_version = estimate.version
+            return
         if not ticket.org_id:
             return
         prediction = (await self.db.execute(
