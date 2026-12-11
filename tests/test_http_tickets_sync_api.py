@@ -54,6 +54,28 @@ async def test_client_full_journey_over_http(api, db_session):
 
 
 @pytest.mark.asyncio
+async def test_queue_front_alert_only_when_the_client_moves_up(api, db_session):
+    """Pas de « vous êtes le prochain » à la prise du ticket, seulement en avançant."""
+    org, branch, service, counter, agent, first = await make_world(db_session)
+    second = await make_user(db_session)
+
+    await api.post("/api/v1/tickets", json=create_body(branch, service), headers=auth(first))
+    await api.post("/api/v1/tickets", json=create_body(branch, service), headers=auth(second))
+    for user in (first, second):
+        inbox = await api.get("/api/v1/notifications", headers=auth(user))
+        assert inbox.json()["data"]["unread"] == 0, "la position est déjà à l'écran"
+
+    called = await api.post("/api/v1/tickets/counter/call-next", headers=auth(agent), json={
+        "agency_id": branch.id, "service_id": service.id, "counter_id": counter.id,
+    })
+    assert called.status_code == 200 and called.json()["ticket_number"] == "A-001"
+
+    inbox = await api.get("/api/v1/notifications", headers=auth(second))
+    titles = [n["title"] for n in inbox.json()["data"]["items"]]
+    assert len(titles) == 1 and "prochain" in titles[0].lower(), titles
+
+
+@pytest.mark.asyncio
 async def test_client_can_cancel_and_second_ticket_is_blocked_while_active(api, db_session):
     org, branch, service, counter, agent, client = await make_world(db_session)
     first = await api.post("/api/v1/tickets", json=create_body(branch, service), headers=auth(client))

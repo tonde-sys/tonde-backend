@@ -156,3 +156,25 @@ def test_canal_intermediaire_pour_la_tete_de_file():
 
     called = fcm_gateway.build_message("jeton", "t", "b", {"type": "ticket_called"})
     assert called["android"]["notification"]["channel_id"] == fcm_gateway.CHANNEL_URGENT
+
+
+@pytest.mark.asyncio
+async def test_la_position_vue_a_la_prise_du_ticket_n_est_pas_annoncee(
+    db_session, monkeypatch, mock_redis
+):
+    org, tickets = await _queue(db_session, 1)
+    mark_once = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.services.ticket_service.mark_once", mark_once)
+    service = TicketService(db_session)
+    ticket = tickets[0]
+
+    await service._mark_queue_front_known(ticket, 1)
+    await service._mark_queue_front_known(ticket, 3)
+    await service._mark_queue_front_known(ticket, QUEUE_FRONT_SIZE + 1)
+
+    keys = [call.args[0] for call in mark_once.await_args_list]
+    assert keys == [
+        f"queue-front:{ticket.id}:0:next",
+        f"queue-front:{ticket.id}:0:near",
+        f"queue-front:{ticket.id}:0:near",
+    ]

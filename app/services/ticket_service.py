@@ -772,6 +772,9 @@ class TicketService:
         # sondage. C'est le cas le plus fréquent de la journée (un client arrive),
         # et c'est précisément celui que le poste desktop devait attendre 7 secondes.
         await self._publish_counter_activity(ticket, "ticket_created")
+        # La position est déjà à l'écran du client qui vient de prendre son
+        # ticket : on ne lui annonce pas « vous êtes le prochain » en plus.
+        await self._mark_queue_front_known(ticket, position)
         await self._publish_queue_snapshot(ticket.org_id, ticket.agency_id, ticket.service_id)
 
         response = self._to_response(ticket, position=position, total=total, eta=eta)
@@ -2885,6 +2888,29 @@ class TicketService:
             return
         await self._notify_queue_front(org_id, ids[:QUEUE_FRONT_SIZE])
 
+    @staticmethod
+    def _queue_front_key(ticket: Ticket, step: str) -> str:
+        return f"queue-front:{ticket.id}:{ticket.missed_count or 0}:{step}"
+
+    async def _mark_queue_front_known(self, ticket: Ticket, position: int) -> None:
+        """
+        Enregistre comme « déjà annoncés » les paliers de tête de file que le
+        client connaît déjà parce qu'il les voit à la prise du ticket.
+
+        Sans cela, un client qui prend un ticket dans une file vide recevait
+        aussitôt « vous êtes le prochain » en push et dans sa boîte : du bruit,
+        pas une information. Les alertes restent envoyées quand le client
+        AVANCE vers la tête de file. Ne lève jamais.
+        """
+        if position < 1 or position > QUEUE_FRONT_SIZE:
+            return
+        steps = ("next", "near") if position == 1 else ("near",)
+        try:
+            for step in steps:
+                await mark_once(self._queue_front_key(ticket, step), QUEUE_FRONT_TTL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 — au pire une alerte de trop
+            logger.warning(f"Paliers de tête de file non mémorisés ({ticket.number}): {exc}")
+
     async def _notify_queue_front(self, org_id: str, ticket_ids: list[str]) -> None:
         """
         Push « vous êtes le prochain » / « votre tour approche » à la tête de file.
@@ -2916,8 +2942,7 @@ class TicketService:
                     continue
                 position = index + 1
                 step = "next" if position == 1 else "near"
-                key = f"queue-front:{ticket_id}:{ticket.missed_count or 0}:{step}"
-                if not await mark_once(key, QUEUE_FRONT_TTL_SECONDS):
+                if not await mark_once(self._queue_front_key(ticket, step), QUEUE_FRONT_TTL_SECONDS):
                     continue
                 await service.notify_queue_front(ticket, position)
         except Exception as exc:  # noqa: BLE001 — jamais bloquant
