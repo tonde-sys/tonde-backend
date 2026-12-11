@@ -15,7 +15,7 @@ Document source : `docs/CHARLE-TACHES.md` §4 lot 4 et `docs/BACKLOG-BACKEND-202
 | Baseline | `.venv/bin/python -m pytest --tb=short -q` | 679 passed, 261 skipped | avant toute modification |
 | RED | `.venv/bin/python -m pytest tests/test_lot4_lecture_sans_ecriture.py --tb=short -q` | 1 failed, 4 passed | `INSERT INTO eta_predictions ...` émis pendant `get_ticket` ; commit `bb81013` |
 | RED (scheduler) | idem, test `test_scheduler_persiste_les_previsions_en_tache_de_fond` | 1 failed (0 == 1) | aucune prévision persistée par la tâche de fond |
-| GREEN | idem, suite ciblée | 6 passed | commits `49872c9`, `5ea048e`, `0835878` |
+| GREEN | idem, suite ciblée | 7 passed | commits `49872c9`, `5ea048e`, `0835878`, `f0be04f` |
 | Contrats existants | `pytest tests/test_eta_production.py tests/test_eta_pause_contract.py tests/test_eta_milestones.py tests/test_queue_degradation.py tests/test_ticket_visibility.py tests/test_phase5_branch_display.py tests/test_phase9_mobile_contract.py tests/test_security_gateways_realtime.py` | 120 passed, 21 skipped | aucun test existant modifié |
 | Suite complète | `.venv/bin/python -m pytest --tb=short -q` | 685 passed, 261 skipped, 0 failed | après tous les commits |
 
@@ -29,6 +29,7 @@ Document source : `docs/CHARLE-TACHES.md` §4 lot 4 et `docs/BACKLOG-BACKEND-202
 | 4 | `null` signifie « pas de prévision fiable », jamais `0` | `::test_absence_de_capacite_donne_null_pas_zero` | intégration | PASS |
 | 5 | Les métadonnées viennent du calcul, même sans ligne persistée | `::test_metadata_viennent_du_calcul_en_memoire` | intégration | PASS |
 | 6 | La persistance est exécutée par une tâche de fond dédiée | `::test_scheduler_persiste_les_previsions_en_tache_de_fond` | intégration | PASS |
+| 7 | Un calcul interrompu fait un rollback explicite | `::test_persistance_rollback_si_calcul_interrompu` | intégration | PASS |
 
 ## Décision de conception
 
