@@ -38,6 +38,7 @@ class WriteCounter:
     def __init__(self, engine):
         self.engine = engine
         self.writes: list[str] = []
+        self.locks: list[str] = []
 
     def __enter__(self):
         event.listen(self.engine.sync_engine, "before_cursor_execute", self._record)
@@ -51,6 +52,9 @@ class WriteCounter:
         head = statement.lstrip().upper()
         if head.startswith(("INSERT", "UPDATE", "DELETE")):
             self.writes.append(statement)
+        # Le verrou coûteux du lot 4 est un `SELECT ... FOR UPDATE` sur services.
+        if head.startswith("SELECT") and "FOR UPDATE" in statement.upper():
+            self.locks.append(statement)
 
 
 def _client(user_id: str = "client-lot4") -> User:
@@ -110,6 +114,9 @@ async def test_get_ticket_ne_declenche_aucune_ecriture_sql(
     assert writes.writes == [], (
         "GET /tickets/{id} ne doit aucune écriture SQL :\n" + "\n".join(writes.writes)
     )
+    assert writes.locks == [], (
+        "GET /tickets/{id} ne doit aucun SELECT ... FOR UPDATE :\n" + "\n".join(writes.locks)
+    )
 
 
 @pytest.mark.asyncio
@@ -137,18 +144,35 @@ async def test_deux_lectures_ne_creent_pas_de_nouvelle_prediction(
 async def test_lecture_recalcule_quand_la_file_change(
     db_session, ticket_service, file_lisible
 ):
-    """La valeur renvoyée suit l'état courant de la file, sans écriture."""
-    _org, _agency, service, _counter = await _world(db_session)
+    """La réponse suit l'état courant de la file, sans écriture.
+
+    On ajoute un second ticket WAITING entre deux lectures : le total de la file
+    et le `next_ticket_minutes` doivent suivre, et l'ETA du premier ticket reste
+    égal au calcul en mémoire fait au même instant.
+    """
+    org, agency, service, _counter = await _world(db_session)
     ticket = await ticket_service.create_ticket(
         CreateTicketRequest(
-            agency_id=_agency.id, service_id=service.id
+            agency_id=agency.id, service_id=service.id
         ),
         "client-lot4",
         None,
     )
-    vue = await ticket_service.get_ticket(ticket.id, _client())
-    estimate = (await EtaEstimator(db_session).estimate_many([service])).get(service.id)
-    assert vue.estimated_wait_minutes == estimate.ticket_minutes.get(ticket.id)
+    avant = await ticket_service.get_ticket(ticket.id, _client())
+    estimate_avant = (await EtaEstimator(db_session).estimate_many([service])).get(service.id)
+    assert avant.estimated_wait_minutes == estimate_avant.ticket_minutes.get(ticket.id)
+
+    second = await ticket_service.create_ticket(
+        CreateTicketRequest(agency_id=agency.id, service_id=service.id),
+        "client-lot4-bis",
+        None,
+    )
+    with patch("app.services.ticket_service.get_queue_size",
+               new_callable=AsyncMock, return_value=2):
+        apres = await ticket_service.get_ticket(ticket.id, _client())
+    estimate_apres = (await EtaEstimator(db_session).estimate_many([service])).get(service.id)
+    assert apres.total_in_queue == 2, "la file a bien changé entre les deux lectures"
+    assert apres.estimated_wait_minutes == estimate_apres.ticket_minutes.get(ticket.id)
 
 
 @pytest.mark.asyncio
@@ -168,8 +192,12 @@ async def test_absence_de_capacite_donne_null_pas_zero(
     await db_session.commit()
 
     vue = await ticket_service.get_ticket(ticket.id, _client())
-    assert vue.estimated_wait_minutes is None
-    assert vue.estimated_wait_minutes != 0
+    assert vue.estimated_wait_minutes is None, "pas de capacité fiable : null, jamais 0"
+    detail = (await EtaEstimator(db_session).estimate_many([service])).get(service.id)
+    assert detail is not None
+    assert detail.ticket_details.get(ticket.id, None) is None or (
+        detail.ticket_details[ticket.id].wait_seconds is None
+    ), "la prévision indisponible reste marquée comme telle dans le calcul"
 
 
 @pytest.mark.asyncio
@@ -227,3 +255,24 @@ async def test_scheduler_persiste_les_previsions_en_tache_de_fond(db_session):
         select(EtaPrediction).where(EtaPrediction.ticket_id == ticket.id)
     )).scalars().all()
     assert len(predictions) == 1, "la tâche de fond a persisté la prévision"
+
+
+@pytest.mark.asyncio
+async def test_persistance_rollback_si_calcul_interrompu(db_session, file_lisible):
+    """Une estimation partiellement calculée ne laisse pas de transaction ouverte."""
+    _org, agency, service, _counter = await _world(db_session)
+    await TicketService(db_session).create_ticket(
+        CreateTicketRequest(agency_id=agency.id, service_id=service.id),
+        "client-rollback",
+        None,
+    )
+    estimator = EtaEstimator(db_session)
+    rollback = AsyncMock()
+    db_session.rollback = rollback
+
+    with patch.object(EtaEstimator, "estimate_many",
+                      new_callable=AsyncMock, side_effect=RuntimeError("panne")):
+        with pytest.raises(RuntimeError):
+            await estimator.persist_due_forecasts()
+
+    rollback.assert_awaited_once()

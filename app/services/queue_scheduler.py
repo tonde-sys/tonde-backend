@@ -157,16 +157,6 @@ class QueueScheduler:
             if await self._safely(org_id, ticket_id, "absence automatique", "auto_mark_absent"):
                 stats["absent"] += 1
 
-        # Persistance des prévisions ETA (lot 4) : écriture séparée de la lecture.
-        # Marqueur dédié pour ne pas voler le créneau de la maintenance, et une
-        # seule instance par intervalle comme pour toute tâche de fond.
-        if await mark_once("forecasts", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):
-            try:
-                async with self._session_factory() as forecast_session:
-                    stats["forecasts"] = await EtaEstimator(forecast_session).persist_due_forecasts()
-            except Exception as exc:  # noqa: BLE001 — une prévision n'est jamais critique
-                logger.warning(f"Scheduler : persistance des prévisions échouée : {exc}")
-
         # Maintenance : une seule instance par intervalle (marqueur SET NX)
         if await mark_once("maintenance", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):
             try:
@@ -195,6 +185,15 @@ class QueueScheduler:
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"Scheduler : maintenance échouée : {exc}", exc_info=True)
 
+        # Persistance des prévisions ETA (lot 4) : écriture séparée de la lecture.
+        # Après la maintenance, pour ne jamais retarder les transitions métier
+        # (absence, expiration) si un calcul de prévision s'allonge.
+        if await mark_once("forecasts", max(1, settings.MAINTENANCE_INTERVAL_SECONDS - 1)):
+            try:
+                async with self._session_factory() as forecast_session:
+                    stats["forecasts"] = await EtaEstimator(forecast_session).persist_due_forecasts()
+            except Exception as exc:  # noqa: BLE001 — une prévision n'est jamais critique
+                logger.warning(f"Scheduler : persistance des prévisions échouée : {exc}")
 
         return stats
 

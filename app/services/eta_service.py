@@ -331,8 +331,7 @@ class EtaEstimator:
         Appelée par le scheduler, jamais par un GET : la lecture calcule en
         mémoire et ne touche plus à la base. La déduplication de
         `_persist_forecasts` évite d'insérer une ligne quand la minute, la
-        confiance et le niveau de profil sont inchangés depuis moins de 60 s —
-        donc un passage juste après une mutation de file n'écrit rien de plus.
+        confiance et le niveau de profil sont inchangés depuis moins de 60 s.
         """
         services = (await self.db.execute(
             select(Service)
@@ -352,7 +351,13 @@ class EtaEstimator:
         before = (await self.db.execute(
             select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
         )).scalar() or 0
-        await self.estimate_many(list(services), persist_forecasts=True)
+        try:
+            await self.estimate_many(list(services), persist_forecasts=True)
+        except Exception:
+            # Une prévision partiellement calculée ne doit jamais laisser une
+            # transaction ouverte : les services suivants n'ont pas été traités.
+            await self.db.rollback()
+            raise
         await self.db.commit()
         after = (await self.db.execute(
             select(func.count(EtaPrediction.id)).where(EtaPrediction.service_id.in_(service_ids))
