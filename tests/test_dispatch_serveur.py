@@ -1,0 +1,104 @@
+"""
+D1 — le serveur arbitre le service à appeler.
+
+Constat (backlog §5) : `CallNextRequest.service_id` est obligatoire, donc le
+desktop porte la règle « choisir la file la plus chargée ». Un guichet peut
+appeler n'importe quel service de sa branch, hors de sa compétence.
+
+Le serveur doit choisir le service quand `service_id` est omis, selon la priorité
+puis l'ancienneté — codées dans le score Redis de chaque file — puis déléguer au
+`pop_next_ticket` existant, sans modifier le moteur de file.
+"""
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.models.branch import Service
+from app.models.user import UserRole
+from app.schemas.ticket import CallNextRequest
+from app.services.ticket_service import TicketService
+from tests.test_queue_atomicity import _make_counter, _make_staff, _world
+from tests.test_ticket_service import _create_test_service
+
+
+def _agent(org_id: str, user_id: str | None = None) -> object:
+    """Un super-viseur passe `_verify_agent_assignment` sans Employee dédié."""
+    from app.models.user import User
+    return User(
+        id=user_id or f"agent-{uuid.uuid4().hex[:8]}",
+        role=UserRole.SUPERVISOR,
+        org_id=org_id,
+    )
+
+
+async def _service(db_session, org_id: str, agency_id: str, name: str, prefix: str) -> Service:
+    service = Service(
+        org_id=org_id,
+        branch_id=agency_id,
+        name=name,
+        ticket_prefix=prefix,
+        avg_duration_minutes=5,
+    )
+    db_session.add(service)
+    await db_session.commit()
+    await db_session.refresh(service)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_call_next_sans_service_id_choisit_la_file_la_plus_ancienne(
+    db_session, mock_redis
+):
+    """Sans service_id, le serveur choisit la tête de file au score le plus bas."""
+    org, agency, service_a, counter, _agent_user = await _world(db_session, counter_open=True)
+    service_b = await _service(db_session, org.id, agency.id, "Crédit", "B")
+
+    # Deux têtes de file : B créé avant A (score plus bas) → B doit être servi.
+    scores = {
+        service_a.id: ("ticket-A", 2000.0),
+        service_b.id: ("ticket-B", 1000.0),
+    }
+    with patch("app.services.ticket_service.peek_next_ticket",
+               new_callable=AsyncMock, side_effect=lambda o, a, s: scores.get(s)):
+        with patch("app.services.ticket_service._get_service", new_callable=AsyncMock):
+            with patch("app.services.ticket_service._pop_and_call",
+                       new_callable=AsyncMock, return_value=None) as pop:
+                await TicketService(db_session).call_next(
+                    agency_id=agency.id,
+                    service_id=None,
+                    counter_id=counter.id,
+                    org_id=org.id,
+                    actor=_agent(org.id),
+                )
+
+    assert pop.await_count == 1
+    assert pop.await_args.args[3] == service_b.id, (
+        "le dispatch doit appeler la file dont la tête est la plus ancienne"
+    )
+
+
+@pytest.mark.asyncio
+async def test_call_next_sans_service_id_file_vide_garde_le_contrat(
+    db_session, mock_redis
+):
+    """Aucune file en attente → 200 success=False, comme aujourd'hui."""
+    org, agency, service, counter, _agent_user = await _world(db_session, counter_open=True)
+    with patch("app.services.ticket_service.peek_next_ticket",
+               new_callable=AsyncMock, return_value=None):
+        with patch("app.services.ticket_service._get_service", new_callable=AsyncMock):
+            result = await TicketService(db_session).call_next(
+                agency_id=agency.id,
+                service_id=None,
+                counter_id=counter.id,
+                org_id=org.id,
+                actor=_agent(org.id),
+            )
+
+    assert result == {"success": False, "message": "Aucun ticket en attente"}
+
+
+def test_call_next_request_accepte_service_id_absent():
+    """Le schéma accepte l'absence de service_id (plus de 422)."""
+    body = CallNextRequest(agency_id="agency", counter_id="counter")
+    assert body.service_id is None
