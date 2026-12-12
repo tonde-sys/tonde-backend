@@ -52,6 +52,9 @@ Thumbs.db
 .workbuddy-ai/
 .kiro/
 
+# Memoire de travail OpenCode (non versionnee)
+opencode.md
+
 # ── Fichiers de provisioning contenant des mots de passe en clair ────────
 # Ces gabarits d'organisation portent des `password_env` avec le mot de passe
 # réel : ils ne doivent jamais entrer dans l'historique Git.
