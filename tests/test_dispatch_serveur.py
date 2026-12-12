@@ -19,7 +19,17 @@ from app.models.user import UserRole
 from app.schemas.ticket import CallNextRequest
 from app.services.ticket_service import TicketService
 from tests.test_queue_atomicity import _make_counter, _make_staff, _world
-from tests.test_ticket_service import _create_test_service
+
+
+async def _service(db_session, org_id: str, agency_id: str, name: str, prefix: str):
+    service = Service(
+        org_id=org_id, branch_id=agency_id, name=name,
+        ticket_prefix=prefix, avg_duration_minutes=5,
+    )
+    db_session.add(service)
+    await db_session.commit()
+    await db_session.refresh(service)
+    return service
 
 
 def _agent(org_id: str, user_id: str | None = None) -> object:
@@ -96,6 +106,35 @@ async def test_call_next_sans_service_id_file_vide_garde_le_contrat(
             )
 
     assert result == {"success": False, "message": "Aucun ticket en attente"}
+
+
+@pytest.mark.asyncio
+async def test_peek_next_ticket_lit_le_score_redis_reel(db_session, mock_redis):
+    """Le dispatch lit de vraies clés Redis, pas un dict de scores fabriqué."""
+    from app.core.redis import add_to_queue, peek_next_ticket, queue_score
+    from app.models.ticket import PRIORITY_SCORES, TicketPriority
+
+    org, agency, service_a, _counter, _ = await _world(db_session, counter_open=True)
+    service_b = await _service(db_session, org.id, agency.id, "Crédit", "B")
+    # B créé avant A → score plus bas, donc B doit être élu.
+    priorite = PRIORITY_SCORES[TicketPriority.STANDARD]
+    await add_to_queue(org.id, agency.id, service_b.id, "ticket-B", priorite, sequence=1)
+    await add_to_queue(org.id, agency.id, service_a.id, "ticket-A", priorite, sequence=2)
+
+    # Le mock Redis de conftest renvoie [] par défaut : on simule le ZRANGE
+    # WITHSCORES réel, avec un membre en bytes pour vérifier le décodage.
+    score_b = queue_score(priorite, 1)
+    score_a = queue_score(priorite, 2)
+    mock_redis.zrange.side_effect = [
+        [(b"ticket-B", score_b)],
+        [(b"ticket-A", score_a)],
+    ]
+    tete_b = await peek_next_ticket(org.id, agency.id, service_b.id)
+    tete_a = await peek_next_ticket(org.id, agency.id, service_a.id)
+    assert tete_b is not None and tete_a is not None
+    assert tete_b[0] == "ticket-B" and tete_a[0] == "ticket-A"
+    assert tete_b[1] == score_b
+    assert tete_b[1] < tete_a[1]
 
 
 def test_call_next_request_accepte_service_id_absent():
