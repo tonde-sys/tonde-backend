@@ -241,7 +241,10 @@ class QueueUpdateEvent(BaseModel):
 class CallNextRequest(BaseModel):
     """Requête du guichetier pour appeler le prochain ticket."""
     agency_id: str
-    service_id: str   # File à cibler — chaque service a sa propre file Redis
+    # Optionnel depuis D1 : quand il est absent, le serveur arbitre entre les
+    # services éligibles du guichet (priorité puis ancienneté). Le desktop n'a
+    # plus à porter cette règle métier, ni à risquer un appel hors compétence.
+    service_id: str | None = None
     counter_id: str
     # Ignoré par le serveur : le nom affiché vient de la base (Counter.name).
     # Champ conservé optionnel pour rester compatible avec les clients existants.

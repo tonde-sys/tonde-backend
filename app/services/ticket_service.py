@@ -42,6 +42,7 @@ from app.core.redis import (
     get_queue_snapshot,
     mark_once,
     next_ticket_sequence,
+    peek_next_ticket,
     pop_next_ticket,
     queue_score,
     release_ticket_creation_lock,
@@ -1596,10 +1597,40 @@ class TicketService:
         )
         return True
 
+    async def _resolve_dispatch_service(
+        self, agency_id: str, org_id: str
+    ) -> str | None:
+        """Choisit la file à servir quand le client n'a pas précisé de service.
+
+        Le score Redis de chaque tête de file code déjà la priorité puis
+        l'ancienneté (voir `queue_score`). On lit ces têtes sans rien retirer :
+        le `pop_next_ticket` existant garde l'atomicité ZPOPMIN + CAS, et le
+        moteur de file n'est pas modifié. Les services sont filtrés par org et
+        branch : aucun ticket d'une autre agence ne peut être dispatché ici.
+        """
+        services = (await self.db.execute(
+            select(Service).where(
+                Service.branch_id == agency_id,
+                Service.is_active.is_(True),
+                Service.org_id == org_id,
+            )
+        )).scalars().all()
+        meilleur_score: float | None = None
+        meilleur_service: str | None = None
+        for service in services:
+            tete = await peek_next_ticket(org_id, agency_id, service.id)
+            if tete is None:
+                continue
+            score = tete[1]
+            if meilleur_score is None or score < meilleur_score:
+                meilleur_score = score
+                meilleur_service = service.id
+        return meilleur_service
+
     async def call_next(
         self,
         agency_id: str,
-        service_id: str,
+        service_id: str | None,
         counter_id: str,
         org_id: str,
         actor: User,
@@ -1649,6 +1680,12 @@ class TicketService:
         # « guichet libre » tous les deux. Le verrou est relâché au premier commit.
         counter = await self._get_callable_counter(counter_id, agency_id, org_id, for_update=True)
         await self._verify_agent_assignment(actor, counter)
+        if service_id is None:
+            service_id = await self._resolve_dispatch_service(agency_id, org_id)
+            if service_id is None:
+                # Toutes les files sont vides : on garde le contrat historique
+                # du mobile (200 success=False), pas une erreur HTTP.
+                return {"success": False, "message": "Aucun ticket en attente"}
         await self._get_service(service_id, agency_id, org_id)
         await self._assert_counter_free(counter)
 

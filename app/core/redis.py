@@ -520,6 +520,28 @@ async def get_next_ticket(org_id: str, agency_id: str, service_id: str) -> Optio
     return results[0] if results else None
 
 
+async def peek_next_ticket(
+    org_id: str, agency_id: str, service_id: str
+) -> Optional[tuple[str, float]]:
+    """
+    Lit la tête d'une file sans la modifier (ZRANGE WITHSCORES).
+
+    Le score code la priorité puis l'ancienneté : le dispatch serveur compare
+    ces scores entre services avant de déléguer au ZPOPMIN existant. Sans cette
+    lecture, on ne pourrait pas arbitrer plusieurs files sans toucher au moteur.
+    """
+    r = await get_redis()
+    results = await r.zrange(
+        _queue_key(org_id, agency_id, service_id), 0, 0, withscores=True
+    )
+    if not results:
+        return None
+    member, score = results[0]
+    if isinstance(member, bytes):
+        member = member.decode()
+    return member, float(score)
+
+
 async def pop_next_ticket(
     org_id: str, agency_id: str, service_id: str
 ) -> Optional[tuple[str, float]]:

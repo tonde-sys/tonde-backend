@@ -61,9 +61,9 @@ async def test_call_next_sans_service_id_choisit_la_file_la_plus_ancienne(
     }
     with patch("app.services.ticket_service.peek_next_ticket",
                new_callable=AsyncMock, side_effect=lambda o, a, s: scores.get(s)):
-        with patch("app.services.ticket_service._get_service", new_callable=AsyncMock):
-            with patch("app.services.ticket_service._pop_and_call",
-                       new_callable=AsyncMock, return_value=None) as pop:
+        with patch.object(TicketService, "_get_service", new_callable=AsyncMock):
+            with patch.object(TicketService, "_pop_and_call",
+                      new_callable=AsyncMock, return_value=None) as pop:
                 await TicketService(db_session).call_next(
                     agency_id=agency.id,
                     service_id=None,
@@ -86,7 +86,7 @@ async def test_call_next_sans_service_id_file_vide_garde_le_contrat(
     org, agency, service, counter, _agent_user = await _world(db_session, counter_open=True)
     with patch("app.services.ticket_service.peek_next_ticket",
                new_callable=AsyncMock, return_value=None):
-        with patch("app.services.ticket_service._get_service", new_callable=AsyncMock):
+        with patch.object(TicketService, "_get_service", new_callable=AsyncMock):
             result = await TicketService(db_session).call_next(
                 agency_id=agency.id,
                 service_id=None,
