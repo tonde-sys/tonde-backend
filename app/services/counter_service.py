@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
+from app.models.counter_service import CounterServiceAssignment
 from app.models.ticket import Ticket
 from app.schemas.counter import (
     CounterListResponse,
@@ -135,6 +136,62 @@ class CounterService:
         await self.db.commit()
         await self.db.refresh(counter)
         return CounterResponse.model_validate(counter)
+
+    async def get_services(
+        self, counter_id: str, org_id: str, agency_id: str
+    ) -> list[str]:
+        """Services affectés à ce guichet, vérifiés dans l'org et la branch."""
+        counter = await self.get_by_id(counter_id, org_id, agency_id=agency_id)
+        rows = (await self.db.execute(
+            select(CounterServiceAssignment).where(
+                CounterServiceAssignment.counter_id == counter.id,
+                CounterServiceAssignment.org_id == org_id,
+            )
+        )).scalars().all()
+        return [row.service_id for row in rows]
+
+    async def set_services(
+        self, org_id: str, agency_id: str, counter_id: str, service_ids: list[str]
+    ) -> list[str]:
+        """Remplace l'affectation d'un guichet par une liste de services validés.
+
+        Une affectation vide signifie « tous les services de la branch » : on
+        conserve ainsi le comportement des déploiements qui n'ont pas encore
+        configuré leurs guichets.
+        """
+        counter = await self.get_by_id(counter_id, org_id, agency_id=agency_id)
+        uniques = list(dict.fromkeys(service_ids))
+        if uniques:
+            found = (await self.db.execute(
+                select(Service.id).where(
+                    Service.id.in_(uniques),
+                    Service.org_id == org_id,
+                    Service.branch_id == agency_id,
+                    Service.is_active.is_(True),
+                )
+            )).scalars().all()
+            if len(found) != len(uniques):
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "SERVICE_NOT_FOUND",
+                        "message": "Un service n'appartient pas à cette agence",
+                    },
+                )
+        await self.db.execute(
+            CounterServiceAssignment.__table__.delete().where(
+                CounterServiceAssignment.counter_id == counter.id,
+                CounterServiceAssignment.org_id == org_id,
+            )
+        )
+        self.db.add_all([
+            CounterServiceAssignment(
+                org_id=org_id, counter_id=counter.id, service_id=service_id
+            )
+            for service_id in uniques
+        ])
+        await self.db.commit()
+        return uniques
 
     async def get_by_id(
         self, counter_id: str, org_id: str, agency_id: str | None = None

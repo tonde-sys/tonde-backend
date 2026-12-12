@@ -1597,24 +1597,44 @@ class TicketService:
         )
         return True
 
+    async def _eligible_service_ids(
+        self, counter_id: str, agency_id: str, org_id: str
+    ) -> list[str] | None:
+        """Services que ce guichet peut servir, ou None si aucun n'est affecté.
+
+        Sans affectation explicite, on garde le comportement historique (tous
+        les services de la branch) pour ne pas casser les déploiements existants.
+        """
+        from app.models.counter_service import CounterServiceAssignment
+        assigned = (await self.db.execute(
+            select(CounterServiceAssignment).where(
+                CounterServiceAssignment.counter_id == counter_id,
+                CounterServiceAssignment.org_id == org_id,
+            )
+        )).scalars().all()
+        if not assigned:
+            return None
+        return [row.service_id for row in assigned]
+
     async def _resolve_dispatch_service(
-        self, agency_id: str, org_id: str
+        self, agency_id: str, org_id: str, eligible: list[str] | None
     ) -> str | None:
         """Choisit la file à servir quand le client n'a pas précisé de service.
 
         Le score Redis de chaque tête de file code déjà la priorité puis
         l'ancienneté (voir `queue_score`). On lit ces têtes sans rien retirer :
         le `pop_next_ticket` existant garde l'atomicité ZPOPMIN + CAS, et le
-        moteur de file n'est pas modifié. Les services sont filtrés par org et
-        branch : aucun ticket d'une autre agence ne peut être dispatché ici.
+        moteur de file n'est pas modifié. Les services sont filtrés par org,
+        branch et affectation : aucun ticket hors compétence ne peut être servi.
         """
-        services = (await self.db.execute(
-            select(Service).where(
-                Service.branch_id == agency_id,
-                Service.is_active.is_(True),
-                Service.org_id == org_id,
-            )
-        )).scalars().all()
+        query = select(Service).where(
+            Service.branch_id == agency_id,
+            Service.is_active.is_(True),
+            Service.org_id == org_id,
+        )
+        if eligible is not None:
+            query = query.where(Service.id.in_(eligible))
+        services = (await self.db.execute(query)).scalars().all()
         meilleur_score: float | None = None
         meilleur_service: str | None = None
         for service in services:
@@ -1680,12 +1700,23 @@ class TicketService:
         # « guichet libre » tous les deux. Le verrou est relâché au premier commit.
         counter = await self._get_callable_counter(counter_id, agency_id, org_id, for_update=True)
         await self._verify_agent_assignment(actor, counter)
+        eligible = await self._eligible_service_ids(counter_id, agency_id, org_id)
         if service_id is None:
-            service_id = await self._resolve_dispatch_service(agency_id, org_id)
+            service_id = await self._resolve_dispatch_service(
+                agency_id, org_id, eligible
+            )
             if service_id is None:
                 # Toutes les files sont vides : on garde le contrat historique
                 # du mobile (200 success=False), pas une erreur HTTP.
                 return {"success": False, "message": "Aucun ticket en attente"}
+        elif eligible is not None and service_id not in eligible:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "COUNTER_SERVICE_NOT_ALLOWED",
+                    "message": "Ce guichet n'est pas habilité à servir ce service",
+                },
+            )
         await self._get_service(service_id, agency_id, org_id)
         await self._assert_counter_free(counter)
 

@@ -58,6 +58,15 @@ class AssignAgentRequest(BaseModel):
     employee_id: str
 
 
+class AssignServicesRequest(BaseModel):
+    """Remplace les services que ce guichet est habilité à servir (D2).
+
+    Une liste vide restaure le comportement historique : tous les services de
+    la branch restent éligibles au dispatch.
+    """
+    service_ids: list[str]
+
+
 # ── Réponses ──────────────────────────────────────────────────────────────────
 class CounterResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
