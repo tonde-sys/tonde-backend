@@ -612,13 +612,12 @@ async def test_cancel_ticket_passes_service_id_to_remove_from_queue(ticket_servi
     assert positional[2] == service.id, "service_id doit être le 3ème argument de remove_from_queue"
 
 
-def test_callnextrequest_requires_service_id():
-    """CallNextRequest sans service_id lève une ValidationError."""
-    from pydantic import ValidationError
+def test_callnextrequest_sans_service_id_est_valide():
+    """Depuis D1, le serveur arbitre le service quand le champ est absent."""
     from app.schemas.ticket import CallNextRequest
 
-    with pytest.raises(ValidationError):
-        CallNextRequest(agency_id="a-1", counter_id="c-1", counter_name="G1")
+    req = CallNextRequest(agency_id="a-1", counter_id="c-1", counter_name="G1")
+    assert req.service_id is None
 
 
 def test_callnextrequest_valid_with_service_id():
