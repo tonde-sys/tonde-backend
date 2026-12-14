@@ -241,11 +241,27 @@ class QueueUpdateEvent(BaseModel):
 class CallNextRequest(BaseModel):
     """Requête du guichetier pour appeler le prochain ticket."""
     agency_id: str
-    service_id: str   # File à cibler — chaque service a sa propre file Redis
+    # Optionnel depuis D1 : quand il est absent, le serveur arbitre entre les
+    # services éligibles du guichet (priorité puis ancienneté). Le desktop n'a
+    # plus à porter cette règle métier, ni à risquer un appel hors compétence.
+    service_id: str | None = None
     counter_id: str
     # Ignoré par le serveur : le nom affiché vient de la base (Counter.name).
     # Champ conservé optionnel pour rester compatible avec les clients existants.
     counter_name: str | None = None
+
+    @field_validator("service_id", mode="before")
+    @classmethod
+    def _blank_service_id_is_absent(cls, value):
+        """Une chaîne vide vaut « non précisé », pas un identifiant.
+
+        Un client qui n'a pas de service à cibler envoie souvent `""` plutôt
+        que d'omettre le champ : sans cette normalisation, on partirait sur
+        `_get_service("")` → 404 au lieu de l'arbitrage serveur.
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class TransferTicketRequest(BaseModel):

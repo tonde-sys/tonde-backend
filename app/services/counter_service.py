@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
+from app.models.counter_service import CounterServiceAssignment
 from app.models.ticket import Ticket
 from app.schemas.counter import (
     CounterListResponse,
@@ -135,6 +136,76 @@ class CounterService:
         await self.db.commit()
         await self.db.refresh(counter)
         return CounterResponse.model_validate(counter)
+
+    async def get_services(
+        self, counter_id: str, org_id: str, agency_id: str
+    ) -> list[str]:
+        """Services affectés à ce guichet, vérifiés dans l'org et la branch."""
+        counter = await self.get_by_id(counter_id, org_id, agency_id=agency_id)
+        # Joindre Service garantit qu'une ligne forgée pointant vers une autre
+        # agence n'est jamais exposée à un admin de branch.
+        rows = (await self.db.execute(
+            select(CounterServiceAssignment.service_id).join(
+                Service, Service.id == CounterServiceAssignment.service_id
+            ).where(
+                CounterServiceAssignment.counter_id == counter.id,
+                CounterServiceAssignment.org_id == org_id,
+                Service.branch_id == agency_id,
+                Service.org_id == org_id,
+            )
+        )).scalars().all()
+        return list(rows)
+
+    async def set_services(
+        self, org_id: str, agency_id: str, counter_id: str, service_ids: list[str]
+    ) -> list[str]:
+        """Remplace l'affectation d'un guichet par une liste de services validés.
+
+        Une affectation vide signifie « tous les services de la branch » : on
+        conserve ainsi le comportement des déploiements qui n'ont pas encore
+        configuré leurs guichets.
+        """
+        counter = await self.get_by_id(counter_id, org_id, agency_id=agency_id)
+        uniques = list(dict.fromkeys(service_ids))
+        if uniques:
+            found = (await self.db.execute(
+                select(Service.id).where(
+                    Service.id.in_(uniques),
+                    Service.org_id == org_id,
+                    Service.branch_id == agency_id,
+                    Service.is_active.is_(True),
+                )
+            )).scalars().all()
+            if len(found) != len(uniques):
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "SERVICE_NOT_FOUND",
+                        "message": "Un service n'appartient pas à cette agence",
+                    },
+                )
+        try:
+            await self.db.execute(
+                CounterServiceAssignment.__table__.delete().where(
+                    CounterServiceAssignment.counter_id == counter.id,
+                    CounterServiceAssignment.org_id == org_id,
+                )
+            )
+            self.db.add_all([
+                CounterServiceAssignment(
+                    org_id=org_id, counter_id=counter.id, service_id=service_id
+                )
+                for service_id in uniques
+            ])
+            await self.db.commit()
+        except Exception:
+            # Sans rollback, la session resterait sale après un deadlock ou une
+            # violation de l'index unique, et le handler répondrait 500 alors
+            # que l'affectation n'a pas changé.
+            await self.db.rollback()
+            raise
+        # On relit : la réponse doit décrire ce qui est réellement persisté.
+        return await self.get_services(counter_id, org_id, agency_id)
 
     async def get_by_id(
         self, counter_id: str, org_id: str, agency_id: str | None = None

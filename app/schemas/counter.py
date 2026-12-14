@@ -2,7 +2,8 @@
 Schémas Pydantic v2 pour le module Counters (Guichets).
 """
 from datetime import datetime, timezone
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from typing import Annotated
 
 
 # ── Requêtes ──────────────────────────────────────────────────────────────────
@@ -56,6 +57,19 @@ class PauseCounterRequest(BaseModel):
 class AssignAgentRequest(BaseModel):
     """Assigne un agent à ce guichet."""
     employee_id: str
+
+
+class AssignServicesRequest(BaseModel):
+    """Remplace les services que ce guichet est habilité à servir (D2).
+
+    Une liste vide restaure le comportement historique : tous les services de
+    la branch restent éligibles au dispatch.
+    """
+    # Une liste non bornée permettrait un `IN (...)` géant ; les IDs sont des
+    # UUID, donc on refuse les chaînes vides ou mal formées avant la base.
+    service_ids: list[Annotated[str, StringConstraints(min_length=36, max_length=36)]] = Field(
+        default_factory=list, max_length=100
+    )
 
 
 # ── Réponses ──────────────────────────────────────────────────────────────────

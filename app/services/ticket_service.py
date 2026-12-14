@@ -16,6 +16,7 @@ Responsabilités :
 Toute modification de ce fichier doit être analysée
 avec soin : c'est le cœur du système.
 """
+import asyncio
 import json
 import logging
 import math
@@ -42,6 +43,7 @@ from app.core.redis import (
     get_queue_snapshot,
     mark_once,
     next_ticket_sequence,
+    peek_next_ticket,
     pop_next_ticket,
     queue_score,
     release_ticket_creation_lock,
@@ -52,6 +54,7 @@ from app.core.redis import (
 from app.models.audit_log import AuditAction, AuditLog
 from app.models.branch import Branch, Service
 from app.models.counter import Counter
+from app.models.counter_service import CounterServiceAssignment
 from app.models.employee import Employee, EmployeeStatus
 from app.models.eta import EtaPrediction, EtaServiceProfile
 from app.models.organization import Organization
@@ -1596,16 +1599,90 @@ class TicketService:
         )
         return True
 
+    async def _eligible_service_ids(
+        self, counter_id: str, agency_id: str, org_id: str
+    ) -> list[str] | None:
+        """Services que ce guichet peut servir, ou None si aucun n'est affecté.
+
+        Sans affectation explicite, on garde le comportement historique (tous
+        les services de la branch) pour ne pas casser les déploiements existants.
+        """
+        # La jointure sur Service est indispensable : une ligne forgée avec un
+        # org_id valide mais un service d'une autre agence ne doit jamais être
+        # considérée comme une affectation de ce guichet.
+        assigned = (await self.db.execute(
+            select(CounterServiceAssignment.service_id).join(
+                Service, Service.id == CounterServiceAssignment.service_id
+            ).where(
+                CounterServiceAssignment.counter_id == counter_id,
+                CounterServiceAssignment.org_id == org_id,
+                Service.branch_id == agency_id,
+                Service.org_id == org_id,
+            )
+        )).scalars().all()
+        if not assigned:
+            return None
+        return list(assigned)
+
+    async def _resolve_dispatch_service(
+        self, agency_id: str, org_id: str, eligible: list[str] | None
+    ) -> str | None:
+        """Choisit la file à servir quand le client n'a pas précisé de service.
+
+        Le score Redis de chaque tête de file code déjà la priorité puis
+        l'ancienneté (voir `queue_score`). On lit ces têtes sans rien retirer :
+        le `pop_next_ticket` existant garde l'atomicité ZPOPMIN + CAS, et le
+        moteur de file n'est pas modifié. Les services sont filtrés par org,
+        branch et affectation : aucun ticket hors compétence ne peut être servi.
+        """
+        query = select(Service).where(
+            Service.branch_id == agency_id,
+            Service.is_active.is_(True),
+            Service.org_id == org_id,
+        )
+        if eligible is not None:
+            query = query.where(Service.id.in_(eligible))
+        services = (await self.db.execute(query)).scalars().all()
+        if not services:
+            return None
+        # Les lectures sont indépendantes : on les lance ensemble plutôt qu'en
+        # série, sinon un appel « suivant » coûte un aller-retour Redis par
+        # service de l'agence. `gather` conserve l'ordre, donc le départage
+        # entre deux scores égaux reste déterministe.
+        tetes = await asyncio.gather(*(
+            peek_next_ticket(org_id, agency_id, service.id)
+            for service in services
+        ))
+        meilleur_score: float | None = None
+        meilleur_service: str | None = None
+        for service, tete in zip(services, tetes):
+            if tete is None:
+                continue
+            score = tete[1]
+            if meilleur_score is None or score < meilleur_score:
+                meilleur_score = score
+                meilleur_service = service.id
+        return meilleur_service
+
     async def call_next(
         self,
         agency_id: str,
-        service_id: str,
+        service_id: str | None,
         counter_id: str,
         org_id: str,
         actor: User,
     ) -> dict:
         """
         Le guichetier appelle le prochain ticket de la file du service.
+
+        Depuis D1, `service_id` peut être omis : le serveur arbitre alors entre
+        les services éligibles du guichet (score Redis = priorité puis ancienneté).
+        Le choix est fait à partir d'une lecture des têtes de file : un autre
+        guichet peut dépiler la file élue entre cette lecture et le ZPOPMIN. On
+        retente alors l'arbitrage une fois ; si aucune file n'a plus de ticket,
+        on répond `success=False` plutôt que de fabriquer un ticket ailleurs.
+        L'atomicité ZPOPMIN + CAS garantit qu'un ticket n'est jamais servi deux
+        fois, mais elle est par file, pas entre toutes les files.
 
         Garanties :
           - Atomicité Redis : le ticket est retiré de la file par une seule commande
@@ -1629,7 +1706,7 @@ class TicketService:
 
         Args:
             agency_id: ID de l'agence du guichetier
-            service_id: ID du service dont appeler le prochain ticket (DÉCISION 5)
+            service_id: ID du service, ou None pour laisser le serveur arbitrer (D1)
             counter_id: ID du guichet appelant
             org_id: ID de l'organisation (isolation multi-tenant)
             actor: Utilisateur qui appelle (contrôle d'affectation et audit)
@@ -1640,7 +1717,8 @@ class TicketService:
 
         Raises:
             HTTPException 400: Guichet fermé
-            HTTPException 403: Agent non affecté à ce guichet
+            HTTPException 403: Agent non affecté, ou service hors compétence du guichet
+                (COUNTER_SERVICE_NOT_ALLOWED)
             HTTPException 404: Guichet ou service introuvable dans cette branch/org
             HTTPException 409: Le guichet traite déjà un client (COUNTER_BUSY)
         """
@@ -1649,6 +1727,24 @@ class TicketService:
         # « guichet libre » tous les deux. Le verrou est relâché au premier commit.
         counter = await self._get_callable_counter(counter_id, agency_id, org_id, for_update=True)
         await self._verify_agent_assignment(actor, counter)
+        eligible = await self._eligible_service_ids(counter_id, agency_id, org_id)
+        dispatched = service_id is None
+        if dispatched:
+            service_id = await self._resolve_dispatch_service(
+                agency_id, org_id, eligible
+            )
+            if service_id is None:
+                # Toutes les files sont vides : on garde le contrat historique
+                # du mobile (200 success=False), pas une erreur HTTP.
+                return {"success": False, "message": "Aucun ticket en attente"}
+        elif eligible is not None and service_id not in eligible:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "COUNTER_SERVICE_NOT_ALLOWED",
+                    "message": "Ce guichet n'est pas habilité à servir ce service",
+                },
+            )
         await self._get_service(service_id, agency_id, org_id)
         await self._assert_counter_free(counter)
 
@@ -1657,7 +1753,7 @@ class TicketService:
         actor_id, actor_role = actor.id, actor.role.value
 
         ticket: Ticket | None = None
-        for attempt in range(2):  # 2e tentative uniquement après une reconstruction depuis la base
+        for attempt in range(2):  # 2e tentative après reconstruction ou arbitrage périmé
             ticket = await self._pop_and_call(
                 counter_id, counter_name, agency_id, service_id, org_id, actor_id, actor_role
             )
@@ -1669,6 +1765,14 @@ class TicketService:
                     f"(branch={agency_id} service={service_id})"
                 )
                 continue
+            # TOCTOU : entre la lecture des têtes et le ZPOPMIN, un autre guichet
+            # a pu vider la file élue. On réarbitre une fois plutôt que de répondre
+            # "Aucun ticket" alors qu'une autre file attend peut-être encore.
+            if dispatched and attempt == 0:
+                reelu = await self._resolve_dispatch_service(agency_id, org_id, eligible)
+                if reelu is not None and reelu != service_id:
+                    service_id = reelu
+                    continue
             return {"success": False, "message": "Aucun ticket en attente"}
 
         assert ticket is not None

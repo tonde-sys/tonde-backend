@@ -16,7 +16,12 @@ from app.core.database import get_db
 from app.core.deps import get_current_admin_agency, get_current_agent
 from app.models.employee import Employee, EmployeeStatus
 from app.models.user import User, UserRole
-from app.schemas.counter import CreateCounterRequest, PauseCounterRequest, UpdateCounterRequest
+from app.schemas.counter import (
+    AssignServicesRequest,
+    CreateCounterRequest,
+    PauseCounterRequest,
+    UpdateCounterRequest,
+)
 from app.services.counter_service import CounterService
 
 router = APIRouter()
@@ -105,6 +110,37 @@ async def update_counter(
     await assert_branch_access(db, current_user, org_id, branch_id)
     result = await CounterService(db).update(counter_id, org_id, body, agency_id=branch_id)
     return {"success": True, "data": result, "message": "Guichet mis à jour"}
+
+
+@router.get("/{counter_id}/services", response_model=None)
+async def get_counter_services(
+    org_id: str,
+    branch_id: str,
+    counter_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_admin_agency),
+) -> dict:
+    """Liste les services affectés à ce guichet (D2)."""
+    await assert_branch_access(db, current_user, org_id, branch_id)
+    services = await CounterService(db).get_services(counter_id, org_id, branch_id)
+    return {"success": True, "data": {"service_ids": services}}
+
+
+@router.put("/{counter_id}/services", response_model=None)
+async def set_counter_services(
+    org_id: str,
+    branch_id: str,
+    counter_id: str,
+    body: AssignServicesRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_admin_agency),
+) -> dict:
+    """Affecte les services que ce guichet est habilité à servir (D2)."""
+    await assert_branch_access(db, current_user, org_id, branch_id)
+    services = await CounterService(db).set_services(
+        org_id, branch_id, counter_id, body.service_ids
+    )
+    return {"success": True, "data": {"service_ids": services}, "message": "Services mis à jour"}
 
 
 @router.post("/{counter_id}/open", response_model=None)

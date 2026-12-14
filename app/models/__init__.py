@@ -11,6 +11,7 @@ from app.models.organization import Organization        # noqa: F401
 from app.models.user import User, UserRole              # noqa: F401
 from app.models.branch import Branch, Service           # noqa: F401  Sprint 2 : Agency → Branch
 from app.models.counter import Counter                  # noqa: F401
+from app.models.counter_service import CounterServiceAssignment  # noqa: F401
 from app.models.employee import Employee, EmployeeStatus  # noqa: F401
 from app.models.ticket import (                         # noqa: F401
     Ticket,
