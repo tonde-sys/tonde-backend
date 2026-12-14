@@ -18,18 +18,7 @@ from app.models.branch import Service
 from app.models.user import UserRole
 from app.schemas.ticket import CallNextRequest
 from app.services.ticket_service import TicketService
-from tests.test_queue_atomicity import _make_counter, _make_staff, _world
-
-
-async def _service(db_session, org_id: str, agency_id: str, name: str, prefix: str):
-    service = Service(
-        org_id=org_id, branch_id=agency_id, name=name,
-        ticket_prefix=prefix, avg_duration_minutes=5,
-    )
-    db_session.add(service)
-    await db_session.commit()
-    await db_session.refresh(service)
-    return service
+from tests.test_queue_atomicity import _world
 
 
 def _agent(org_id: str, user_id: str | None = None) -> object:
@@ -141,3 +130,72 @@ def test_call_next_request_accepte_service_id_absent():
     """Le schéma accepte l'absence de service_id (plus de 422)."""
     body = CallNextRequest(agency_id="agency", counter_id="counter")
     assert body.service_id is None
+
+
+def test_call_next_request_traite_service_id_vide_comme_absent():
+    """`""` ou des espaces valent « non précisé », pas un identifiant."""
+    for vide in ("", "   "):
+        body = CallNextRequest(
+            agency_id="agency", counter_id="counter", service_id=vide
+        )
+        assert body.service_id is None
+    # Un vrai identifiant n'est évidemment pas touché.
+    body = CallNextRequest(
+        agency_id="agency", counter_id="counter", service_id="service-1"
+    )
+    assert body.service_id == "service-1"
+
+
+@pytest.mark.asyncio
+async def test_call_next_rearbitre_si_la_file_elue_est_videe_entre_temps(
+    db_session, mock_redis
+):
+    """TOCTOU : la file élue est vidée entre la lecture et le ZPOPMIN.
+
+    Le serveur doit réarbitrer une fois et appeler la file suivante au lieu de
+    répondre « Aucun ticket » alors qu'une autre file attend encore.
+    """
+    org, agency, service_a, counter, _agent_user = await _world(
+        db_session, counter_open=True
+    )
+    service_b = await _service(db_session, org.id, agency.id, "Crédit", "B")
+
+    # 1er arbitrage : B (1000) devance A (2000). Un autre guichet vide B entre
+    # la lecture et le ZPOPMIN, donc le 2e arbitrage ne voit plus que A.
+    tetes: dict[str, tuple[str, float] | None] = {
+        service_a.id: ("ticket-A", 2000.0),
+        service_b.id: ("ticket-B", 1000.0),
+    }
+
+    async def pop_et_vide_la_file(*_args, **_kwargs):
+        tetes[service_b.id] = None
+        return None
+
+    with patch(
+        "app.services.ticket_service.peek_next_ticket",
+        new_callable=AsyncMock,
+        side_effect=lambda o, a, s: tetes.get(s),
+    ):
+        with patch.object(TicketService, "_get_service", new_callable=AsyncMock):
+            with patch.object(
+                TicketService, "rebuild_queue", new_callable=AsyncMock, return_value=0
+            ):
+                with patch.object(
+                    TicketService,
+                    "_pop_and_call",
+                    new_callable=AsyncMock,
+                    side_effect=pop_et_vide_la_file,
+                ) as pop:
+                    result = await TicketService(db_session).call_next(
+                        agency_id=agency.id,
+                        service_id=None,
+                        counter_id=counter.id,
+                        org_id=org.id,
+                        actor=_agent(org.id),
+                    )
+
+    assert [call.args[3] for call in pop.await_args_list] == [
+        service_b.id,
+        service_a.id,
+    ], "le 2e essai doit porter sur la file réarbitrée, pas sur la file vidée"
+    assert result == {"success": False, "message": "Aucun ticket en attente"}

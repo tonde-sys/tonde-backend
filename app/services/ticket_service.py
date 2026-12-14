@@ -16,6 +16,7 @@ Responsabilités :
 Toute modification de ce fichier doit être analysée
 avec soin : c'est le cœur du système.
 """
+import asyncio
 import json
 import logging
 import math
@@ -1642,10 +1643,19 @@ class TicketService:
         if eligible is not None:
             query = query.where(Service.id.in_(eligible))
         services = (await self.db.execute(query)).scalars().all()
+        if not services:
+            return None
+        # Les lectures sont indépendantes : on les lance ensemble plutôt qu'en
+        # série, sinon un appel « suivant » coûte un aller-retour Redis par
+        # service de l'agence. `gather` conserve l'ordre, donc le départage
+        # entre deux scores égaux reste déterministe.
+        tetes = await asyncio.gather(*(
+            peek_next_ticket(org_id, agency_id, service.id)
+            for service in services
+        ))
         meilleur_score: float | None = None
         meilleur_service: str | None = None
-        for service in services:
-            tete = await peek_next_ticket(org_id, agency_id, service.id)
+        for service, tete in zip(services, tetes):
             if tete is None:
                 continue
             score = tete[1]
