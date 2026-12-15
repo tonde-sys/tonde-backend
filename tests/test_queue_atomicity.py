@@ -328,6 +328,8 @@ async def test_call_next_serves_each_ticket_once_in_order(ticket_service, db_ses
     assert first["success"] is True
     assert first["ticket_id"] == t1.id
     assert first["ticket_number"] == "A-001"
+    # Le service servi est renvoyé : le poste ne le choisit plus (D1).
+    assert first["service_id"] == service.id
     await db_session.refresh(counter)
     assert counter.current_ticket_id == t1.id
 

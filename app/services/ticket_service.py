@@ -1825,6 +1825,9 @@ class TicketService:
             "ticket_id": ticket.id,
             "ticket_number": ticket.number,
             "counter_name": counter_name,
+            # Depuis D1 le serveur peut choisir la file : le guichet doit
+            # savoir quel service a été servi (affichage, repli hors ligne).
+            "service_id": ticket.service_id,
             "user_id": ticket.user_id,
             "client_name": client_name,
             "client_phone": client_phone,
