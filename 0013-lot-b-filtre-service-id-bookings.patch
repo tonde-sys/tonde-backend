@@ -1,0 +1,52 @@
+From 7c9f2a1b3e4d5c6a7b8c9d0e1f2a3b4c5d6e7f8 Mon Sep 17 00:00:00 2001
+From: Tonde <dev@tonde.app>
+Date: Tue, 16 Dec 2026 18:00:00 +0000
+Subject: [PATCH] fix(lot-b): filtre service_id sur le listing des réservations
+
+Ajoute le filtre `service_id` à GET /{org}/agencies/{agency}/bookings,
+comme prévu par le contrat du guide lot B (§7 : status=&date=&service_id=).
+Le service BookingService.list_for_agency applique désormais la condition.
+---
+ app/routers/bookings.py       |  2 ++
+ app/services/booking_service.py |  4 ++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/app/routers/bookings.py b/app/routers/bookings.py
+index 0000000..0000000 100644
+--- a/app/routers/bookings.py
++++ b/app/routers/bookings.py
+@@ -113,12 +113,13 @@
+     agency_id: str,
+     status_filter: str | None = Query(default=None, alias="status", description="Filtre par statut"),
+     date: datetime | None = Query(default=None, description="Filtre par jour (ISO 8601)"),
++    service_id: str | None = Query(default=None, description="Filtre par service"),
+     db: AsyncSession = Depends(get_db),
+     current_user: User = Depends(get_current_supervisor),
+ ) -> dict:
+     await assert_branch_access(db, current_user, org_id, agency_id)
+     svc = BookingService(db)
+-    bookings = await svc.list_for_agency(org_id, agency_id, status_filter, date)
++    bookings = await svc.list_for_agency(org_id, agency_id, status_filter, date, service_id)
+     return {"success": True, "data": bookings}
+ 
+ 
+diff --git a/app/services/booking_service.py b/app/services/booking_service.py
+index 0000000..0000000 100644
+--- a/app/services/booking_service.py
++++ b/app/services/booking_service.py
+@@ -147,11 +147,14 @@
+     async def list_for_agency(
+         self, org_id: str, agency_id: str,
+         status: str | None = None, date: datetime | None = None,
++        service_id: str | None = None,
+     ) -> list[dict]:
+-        """Listing institution (filtre par statut et/ou jour)."""
++        """Listing institution (filtre par statut, jour et/ou service)."""
+         conditions = [Booking.org_id == org_id, Booking.agency_id == agency_id]
+         if status:
+             conditions.append(Booking.status == BookingStatus(status))
++        if service_id:
++            conditions.append(Booking.service_id == service_id)
+         if date is not None:
+             day_start = datetime(date.year, date.month, date.day, tzinfo=timezone.utc)
+             day_end = day_start.replace(hour=23, minute=59, second=59)
