@@ -82,14 +82,19 @@ def test_render_does_not_mutate_counters():
 
 
 def test_scrape_is_not_counted_as_request():
-    """La scrape de /metrics ne doit pas gonfler le total des requêtes HTTP."""
+    """La scrape /metrics passe par le middleware, puis le routeur l'annule.
+
+    Flux réel : le middleware compte la requête (record), puis le routeur
+    signale qu'il s'agissait d'une scrape (record_metrics_scrape). Le total
+    exposé ne doit donc pas inclure cette requête de monitoring.
+    """
     metrics = RequestMetrics()
-    metrics.record(200)
+    metrics.record(200)  # trafic utilisateur
+    metrics.record(200)  # scrape /metrics, comptée par le middleware
+    metrics.record_metrics_scrape()  # le routeur l'annule
 
-    metrics.record_metrics_scrape()
-
-    assert metrics.total_requests == 1
-    assert render_prometheus(metrics).count("tonde_http_requests_total 1") == 1
+    assert metrics.total_requests == 2  # compteur brut inchangé
+    assert "tonde_http_requests_total 1\n" in render_prometheus(metrics)
 
 
 def test_error_timestamp_is_zero_without_incident():
