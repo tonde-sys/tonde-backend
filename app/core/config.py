@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     DEBUG: bool = True
 
+    # Token de scrape pour /metrics. Un token dédié évite de donner un JWT
+    # utilisateur (15 min, lié à une personne) à un scrapeur automatique.
+    METRICS_TOKEN: str = ""
+
     # ── Base de données ───────────────────────────────────────
     DATABASE_URL: str
 
@@ -353,6 +357,11 @@ class Settings(BaseSettings):
                 problems.append(
                     "ALLOWED_ORIGINS ne peut pas contenir '*' "
                     "(incompatible avec allow_credentials=True)"
+                )
+            if not self.METRICS_TOKEN:
+                problems.append(
+                    "METRICS_TOKEN est obligatoire : sans lui, /metrics serait "
+                    "lisible par n'importe qui en production"
                 )
             if problems:
                 raise ValueError("Configuration de production dangereuse : " + " ; ".join(problems))

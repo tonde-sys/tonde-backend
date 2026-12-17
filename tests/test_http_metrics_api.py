@@ -10,12 +10,12 @@ Ce que ces tests protègent :
 """
 from __future__ import annotations
 
+import httpx
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 
 from app.core.config import Settings
-from tests.http_helpers import api  # noqa: F401 — fixture importée par nom
-from tests.test_queue_atomicity import real_redis  # noqa: F401 — dépendance de api
 
 
 @pytest.fixture
@@ -25,27 +25,44 @@ def metrics_token(monkeypatch):
     return "token-de-test-metrics"
 
 
+@pytest_asyncio.fixture
+async def metrics_client(metrics_token):
+    """Client ASGI minimal : /metrics ne touche ni à la DB ni à Redis.
+
+    La fixture `api` du projet exige une vraie Redis (port 6380) indisponible
+    sur le poste de développement. Ici on monte l'app telle quelle avec un
+    client httpx ASGI : le token et le rendu des compteurs suffisent. La CI,
+    elle, exécute aussi les tests avec la pile complète.
+    """
+    from app.main import app
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
+
+
 @pytest.mark.asyncio
-async def test_metrics_requires_token(api, metrics_token):
+async def test_metrics_requires_token(metrics_client, metrics_token):
     """Sans token, la route refuse l'accès avant toute lecture des compteurs."""
-    response = await api.get("/metrics")
+    response = await metrics_client.get("/metrics")
 
     assert response.status_code == 401
-    assert response.json()["error"]["code"] == "METRICS_UNAUTHORIZED"
+    assert response.json()["detail"]["code"] == "METRICS_UNAUTHORIZED"
 
 
 @pytest.mark.asyncio
-async def test_metrics_rejects_wrong_token(api, metrics_token):
+async def test_metrics_rejects_wrong_token(metrics_client, metrics_token):
     """Un mauvais token ne doit pas donner plus d'information qu'une absence."""
-    response = await api.get("/metrics", headers={"X-Metrics-Token": "mauvais-token"})
+    response = await metrics_client.get("/metrics", headers={"X-Metrics-Token": "mauvais-token"})
 
     assert response.status_code == 401
 
 
 @pytest.mark.asyncio
-async def test_metrics_returns_prometheus_text(api, metrics_token):
+async def test_metrics_returns_prometheus_text(metrics_client, metrics_token):
     """Le bon token renvoie du texte Prometheus, pas du JSON."""
-    response = await api.get("/metrics", headers={"X-Metrics-Token": metrics_token})
+    response = await metrics_client.get("/metrics", headers={"X-Metrics-Token": metrics_token})
 
     assert response.status_code == 200
     assert "text/plain" in response.headers["content-type"]

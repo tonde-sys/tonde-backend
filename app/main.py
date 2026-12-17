@@ -39,6 +39,7 @@ from app.routers import (
     feedback,
     health,
     legal,
+    metrics,
     notifications,
     organizations,
     public,
@@ -208,6 +209,7 @@ async def record_request_metrics(request: Request, call_next):
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 app.include_router(health.router)  # /health, /health/live, /health/ready, /health/detailed
+app.include_router(metrics.router)  # /metrics — texte Prometheus, token de scrape requis
 app.include_router(legal.router)   # /legal, /legal/privacy, /legal/admin, ...
 app.include_router(legal.admin_router)  # /api/v1/legal/admin — super_admin uniquement
 app.include_router(auth.router,            prefix="/api/v1/auth",          tags=["🔐 Auth"])
