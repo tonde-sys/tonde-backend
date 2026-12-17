@@ -16,7 +16,6 @@ from fastapi.responses import PlainTextResponse
 
 from app.core.config import settings
 from app.core.metrics import render_prometheus, request_metrics
-from app.core.middlewares import limiter
 
 router = APIRouter(tags=["📈 Observabilité"])
 
@@ -45,15 +44,17 @@ def require_metrics_token(authorization: str | None = Header(default=None)) -> N
             raise _unauthorized("Token de scrape non configuré")
         return
 
-    if not authorization or not authorization.startswith("Bearer "):
+    scheme, _, token = authorization.partition(" ") if authorization else ("", "", "")
+    # RFC 7235 : le schéma d'authentification est insensible à la casse.
+    if scheme.lower() != "bearer" or not token:
         raise _unauthorized("Token de scrape invalide")
-    token = authorization[len("Bearer "):]
-    if not hmac.compare_digest(token, expected):
+    # compare_digest sur des str lève TypeError pour les caractères non-ASCII :
+    # on compare des octets pour toujours répondre 401, jamais 500.
+    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise _unauthorized("Token de scrape invalide")
 
 
 @router.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
-@limiter.exempt
 async def prometheus_metrics(
     request: Request,  # noqa: ARG001 — requis par slowapi pour le décorateur exempt
     _: None = Depends(require_metrics_token),

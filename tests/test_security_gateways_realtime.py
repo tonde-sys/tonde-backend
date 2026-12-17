@@ -42,7 +42,7 @@ def make_settings(**overrides) -> Settings:
                   # /metrics exige un token hors development (garde-fou ajouté
                   # avec l'observabilité) : on le fournit par défaut aux tests
                   # de configuration de production.
-                  METRICS_TOKEN="token-de-test-pour-les-configs")
+                  METRICS_TOKEN="test_only_a1b2c3d4e5f60718293a4b5c6d7e8f90")
     values.update(overrides)
     return Settings(_env_file=None, **values)
 

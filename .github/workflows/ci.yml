@@ -135,7 +135,7 @@ jobs:
           # /metrics exige un token de scrape hors development : la CI doit
           # fournir la même variable que la production, sinon l'audit de
           # configuration refuse de démarrer (comportement voulu).
-          METRICS_TOKEN: token-de-scrape-pour-la-ci-uniquement
+          METRICS_TOKEN: ci_only_9f3a7c1e5b2d8046a7e1c9b4f2d60835
         run: |
           python - <<'PY'
           from app.core.config import Settings

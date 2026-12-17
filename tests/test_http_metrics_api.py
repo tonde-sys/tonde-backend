@@ -59,7 +59,6 @@ async def test_metrics_requires_token(metrics_client, metrics_token):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header", [
     "Bearer mauvais-token",
-    "bearer token-de-test-metrics",   # casse du schéma acceptée (RFC 7235)
     "Bearer  token-de-test-metrics",  # double espace → 401
     "Bearer ",                        # token vide
 ])
@@ -68,6 +67,15 @@ async def test_metrics_rejects_invalid_tokens(metrics_client, metrics_token, hea
     response = await metrics_client.get("/metrics", headers={"Authorization": header})
 
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_metrics_accepts_lowercase_bearer(metrics_client, metrics_token):
+    """RFC 7235 : le schéma d'authentification est insensible à la casse."""
+    response = await metrics_client.get(
+        "/metrics", headers={"Authorization": f"bearer {metrics_token}"}
+    )
+    assert response.status_code == 200
 
 
 def test_non_ascii_token_is_rejected_without_500(monkeypatch):
