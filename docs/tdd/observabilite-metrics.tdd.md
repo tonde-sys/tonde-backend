@@ -14,7 +14,7 @@ Deux agents ECC en amont : `code-explorer` (inventaire des compteurs) et `archit
 ## Décisions (questions laissées en PR, règle 8)
 
 - Route à la **racine `/metrics`** (convention Prometheus, alignée sur `/health*`), `include_in_schema=False` (ne pas annoncer la surface d'attaque).
-- Protection par **token dédié `X-Metrics-Token`**, comparé en `hmac.compare_digest` ; `METRICS_TOKEN` obligatoire en production (fail-closed).
+- Protection par **token dédié `Authorization: Bearer`** (format natif Prometheus), comparé en `hmac.compare_digest` ; `METRICS_TOKEN` obligatoire en production (fail-closed).
 - **Aucune dépendance ajoutée** (règle 5) : formatage Prometheus manuel dans `app/core/metrics.py`.
 - 404 **métier** non compté comme incident ; seul un 404 de route inexistante l'est.
 - La scrape est **exclue** du total des requêtes via `record_metrics_scrape()` (le monitoring ne s'auto-observe pas).

@@ -21,26 +21,35 @@ from app.core.middlewares import limiter
 router = APIRouter(tags=["📈 Observabilité"])
 
 
-def require_metrics_token(x_metrics_token: str | None = Header(default=None)) -> None:
-    """Vérifie le token de scrape en temps constant (pas de fuite par timing)."""
+def require_metrics_token(authorization: str | None = Header(default=None)) -> None:
+    """Vérifie le token de scrape en temps constant (pas de fuite par timing).
+
+    On lit `Authorization: Bearer <token>` plutôt qu'un header maison : c'est
+    le format que Prometheus sait envoyer nativement dans `scrape_configs`,
+    donc moins de configuration côté monitoring.
+    """
     expected = settings.METRICS_TOKEN
+
+    def _unauthorized(message: str) -> HTTPException:
+        return HTTPException(
+            status_code=401,
+            detail={"code": "METRICS_UNAUTHORIZED", "message": message},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     if not expected:
         # En développement, un token vide laisse la route accessible : c'est
         # pratique pour debugger. L'audit de configuration interdit ce cas en
         # production (voir config.py, _audit_configuration).
         if not settings.is_development:
-            raise HTTPException(
-                status_code=401,
-                detail={"code": "METRICS_UNAUTHORIZED", "message": "Token de scrape non configuré"},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            raise _unauthorized("Token de scrape non configuré")
         return
-    if not x_metrics_token or not hmac.compare_digest(x_metrics_token, expected):
-        raise HTTPException(
-            status_code=401,
-            detail={"code": "METRICS_UNAUTHORIZED", "message": "Token de scrape invalide"},
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise _unauthorized("Token de scrape invalide")
+    token = authorization[len("Bearer "):]
+    if not hmac.compare_digest(token, expected):
+        raise _unauthorized("Token de scrape invalide")
 
 
 @router.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)

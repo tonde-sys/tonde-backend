@@ -42,6 +42,11 @@ async def metrics_client(metrics_token):
         yield client
 
 
+def _bearer(token: str) -> dict[str, str]:
+    """Header standard que Prometheus sait envoyer nativement."""
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.mark.asyncio
 async def test_metrics_requires_token(metrics_client, metrics_token):
     """Sans token, la route refuse l'accès avant toute lecture des compteurs."""
@@ -54,7 +59,7 @@ async def test_metrics_requires_token(metrics_client, metrics_token):
 @pytest.mark.asyncio
 async def test_metrics_rejects_wrong_token(metrics_client, metrics_token):
     """Un mauvais token ne doit pas donner plus d'information qu'une absence."""
-    response = await metrics_client.get("/metrics", headers={"X-Metrics-Token": "mauvais-token"})
+    response = await metrics_client.get("/metrics", headers=_bearer("mauvais-token"))
 
     assert response.status_code == 401
 
@@ -62,7 +67,7 @@ async def test_metrics_rejects_wrong_token(metrics_client, metrics_token):
 @pytest.mark.asyncio
 async def test_metrics_returns_prometheus_text(metrics_client, metrics_token):
     """Le bon token renvoie du texte Prometheus, pas du JSON."""
-    response = await metrics_client.get("/metrics", headers={"X-Metrics-Token": metrics_token})
+    response = await metrics_client.get("/metrics", headers=_bearer(metrics_token))
 
     assert response.status_code == 200
     assert "text/plain" in response.headers["content-type"]
