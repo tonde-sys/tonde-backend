@@ -18,7 +18,9 @@ Deux agents ECC en amont : `code-explorer` (inventaire des compteurs) et `archit
 - **Aucune dépendance ajoutée** (règle 5) : formatage Prometheus manuel dans `app/core/metrics.py`.
 - 404 **métier** non compté comme incident ; seul un 404 de route inexistante l'est.
 - La scrape est **exclue** du total des requêtes via `record_metrics_scrape()` (le monitoring ne s'auto-observe pas).
-- `@limiter.exempt` vérifié à l'exécution (`limiter._exempt_routes` contient `app.routers.metrics.prometheus_metrics`).
+- ~~`@limiter.exempt`~~ **retiré après revue de sécurité (M-04)** : exempter la route supprimait le seul rate-limit et permettait un brute-force non borné du token (aggravé par S-05/XFF falsifiable). Le plafond global s'applique donc ; l'auto-observation reste corrigée par `record_metrics_scrape()` (soustraction côté rendu).
+- Garde-fou `METRICS_TOKEN` étendu à **staging** (M-01) avec exigence de 32 caractères et liste de placeholders interdits (M-02).
+- Parser `Authorization: Bearer` robuste : schéma insensible à la casse (RFC 7235) et comparaison en octets pour répondre 401, jamais 500, sur un token non-ASCII.
 
 ## Mapping des lots TDD
 

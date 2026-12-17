@@ -56,7 +56,7 @@ def require_metrics_token(authorization: str | None = Header(default=None)) -> N
 
 @router.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
 async def prometheus_metrics(
-    request: Request,  # noqa: ARG001 — requis par slowapi pour le décorateur exempt
+    request: Request,  # noqa: ARG001 — requis par slowapi pour le middleware de limite
     _: None = Depends(require_metrics_token),
 ) -> PlainTextResponse:
     """Expose les compteurs en mémoire de cette instance, au format Prometheus."""
