@@ -14,9 +14,13 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException, Request
-from slowapi.errors import RateLimitExceeded
-
 from app import main as main_module
+
+
+class _FakeRateLimitExceeded(Exception):
+    """Substitut minimal : le handler ne lit que `retry_after`."""
+
+    retry_after = 60
 
 
 def _request() -> Request:
@@ -41,9 +45,7 @@ async def test_rate_limit_handler_records_exactly_one_error(monkeypatch):
     mocked = Mock()
     monkeypatch.setattr(main_module, "request_metrics", mocked)
 
-    exc = RateLimitExceeded("1/minute")
-    exc.error_message = "Trop de requêtes"
-    await main_module.rate_limit_handler(_request(), exc)
+    await main_module.rate_limit_handler(_request(), _FakeRateLimitExceeded())
 
     mocked.record_error.assert_called_once_with("rate_limit")
     mocked.record.assert_not_called()

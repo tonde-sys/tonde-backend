@@ -167,6 +167,9 @@ setup_rate_limiting(app)
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
     """Retourne une erreur 429 structurée quand la limite IP est dépassée."""
+    # Incident séparé du statut HTTP : le middleware compte déjà le 429, mais
+    # c'est cette série qui doit réveiller l'équipe si les limitations explosent.
+    request_metrics.record_error("rate_limit")
     return JSONResponse(
         status_code=429,
         content={
@@ -277,6 +280,9 @@ async def not_found_handler(request, exc):
     detail = getattr(exc, "detail", None)
     if isinstance(detail, dict) and "code" in detail:
         return JSONResponse(status_code=404, content={"detail": detail})
+    # Seule une route inexistante est un incident : un 404 métier (ticket
+    # introuvable) est un cas nominal et ne doit pas déclencher d'alerte.
+    request_metrics.record_error("not_found")
     return JSONResponse(
         status_code=404,
         content={
@@ -303,6 +309,10 @@ async def unhandled_exception_handler(request, exc: Exception):
     Les HTTPException (4xx/5xx métier) ne passent PAS ici : Starlette les
     traite avant avec leur propre handler.
     """
+    # Le middleware compte déjà le statut 500 ; on ajoute seulement l'incident
+    # dans sa propre série. Le log reste le canal du détail, la métrique celui
+    # de l'alerte — sans doubler le compteur HTTP.
+    request_metrics.record_error("unhandled")
     logger.exception(f"Erreur non gérée sur {request.method} {request.url.path}")
     return JSONResponse(
         status_code=500,
