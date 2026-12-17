@@ -30,6 +30,7 @@ from app.routers import (
     analytics,
     audit,
     auth,
+    bookings,
     branches,
     broadcasts,
     counters,
@@ -42,6 +43,9 @@ from app.routers import (
     organizations,
     public,
     qape_review,
+    rbac,
+    rdv,
+    slots,
     sync,
     tickets,
 )
@@ -229,6 +233,26 @@ app.include_router(
     employees.router,
     prefix="/api/v1/organizations/{org_id}/employees",
     tags=["👥 Employees"],
+)
+app.include_router(
+    slots.router,
+    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    tags=["📅 Créneaux (lot B)"],
+)
+app.include_router(
+    bookings.router,
+    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    tags=["📅 Réservations (lot B)"],
+)
+app.include_router(
+    rdv.router,
+    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    tags=["📈 Stats RDV (lot B)"],
+)
+app.include_router(
+    rbac.router,
+    prefix="/api/v1/organizations",
+    tags=["🔐 RBAC (lot B)"],
 )
 
 

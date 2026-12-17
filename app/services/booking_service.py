@@ -1,0 +1,136 @@
+"""
+Service Bookings — Logique métier des réservations (Lot B).
+
+Création, annulation, actions (confirmer, absent, rappel), listing.
+Pattern : Router → Service → Model. Isolation multi-tenant par org_id.
+"""
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.slot import Slot, SlotStatus
+from app.models.slot import Booking, BookingStatus, ACTIVE_BOOKING_STATUSES
+from app.schemas.slot import BookingCreateRequest
+
+
+class BookingService:
+
+    def __init__(self, db: AsyncSession) -> None:
+        self.db = db
+
+    async def create_booking(
+        self,
+        org_id: str,
+        branch_id: str,
+        service_id: str,
+        slot_id: str,
+        user_id: str | None,
+        data: BookingCreateRequest,
+    ) -> Booking:
+        slot = await self.db.scalar(
+            select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
+        )
+        if slot is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Créneau introuvable")
+        if slot.status == SlotStatus.BOOKED:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Créneau déjà réservé")
+        if slot.booked_count >= slot.capacity:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Créneau complet")
+
+        booking = Booking(
+            id=str(uuid.uuid4()),
+            org_id=org_id,
+            branch_id=branch_id,
+            service_id=service_id,
+            slot_id=slot_id,
+            date=slot.date,
+            user_id=user_id,
+            customer_name=data.customer_name,
+            customer_phone=data.customer_phone,
+            customer_email=data.customer_email,
+            notes=data.notes,
+            status=BookingStatus.PENDING,
+        )
+        self.db.add(booking)
+        slot.status = SlotStatus.BOOKED
+        slot.booked_count += 1
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return booking
+
+    async def get_booking(self, org_id: str, booking_id: str) -> Booking:
+        booking = await self.db.scalar(
+            select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
+        )
+        if booking is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Réservation introuvable")
+        return booking
+
+    async def list_bookings(
+        self,
+        org_id: str,
+        branch_id: str | None = None,
+        status_filter: str | None = None,
+        date_filter: str | None = None,
+        service_id: str | None = None,
+    ) -> list[Booking]:
+        conditions = [Booking.org_id == org_id]
+        if branch_id:
+            conditions.append(Booking.branch_id == branch_id)
+        if status_filter:
+            conditions.append(Booking.status == status_filter)
+        if date_filter:
+            conditions.append(Booking.created_at >= date_filter)
+        if service_id:
+            conditions.append(Booking.service_id == service_id)
+        rows = await self.db.scalars(
+            select(Booking).where(*conditions).order_by(Booking.created_at.desc())
+        )
+        return list(rows)
+
+    async def list_my_bookings(self, org_id: str, user_id: str) -> list[Booking]:
+        rows = await self.db.scalars(
+            select(Booking).where(
+                Booking.org_id == org_id,
+                Booking.user_id == user_id,
+            ).order_by(Booking.created_at.desc())
+        )
+        return list(rows)
+
+    async def cancel_booking(self, org_id: str, booking_id: str) -> Booking:
+        booking = await self.get_booking(org_id, booking_id)
+        if booking.status not in ACTIVE_BOOKING_STATUSES:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Réservation déjà terminée")
+        booking.status = BookingStatus.CANCELLED
+        booking.updated_at = datetime.now(timezone.utc)
+        await self._release_slot(booking.slot_id)
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return booking
+
+    async def _transition(
+        self, org_id: str, booking_id: str, new_status: BookingStatus
+    ) -> Booking:
+        booking = await self.get_booking(org_id, booking_id)
+        if booking.status not in ACTIVE_BOOKING_STATUSES:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Réservation déjà terminée")
+        booking.status = new_status
+        booking.updated_at = datetime.now(timezone.utc)
+        if new_status in (BookingStatus.COMPLETED, BookingStatus.ABSENT):
+            await self._release_slot(booking.slot_id)
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return booking
+
+    async def _release_slot(self, slot_id: str) -> None:
+        slot = await self.db.scalar(select(Slot).where(Slot.id == slot_id))
+        if slot is None:
+            return
+        if slot.booked_count > 0:
+            slot.booked_count -= 1
+        if slot.booked_count == 0:
+            slot.status = SlotStatus.AVAILABLE
+        await self.db.commit()
