@@ -132,6 +132,10 @@ jobs:
           DATABASE_URL: postgresql://tonde:tonde123@localhost:5432/tonde_db
           JWT_SECRET_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           ALLOWED_ORIGINS: https://app.example.com
+          # /metrics exige un token de scrape hors development : la CI doit
+          # fournir la même variable que la production, sinon l'audit de
+          # configuration refuse de démarrer (comportement voulu).
+          METRICS_TOKEN: token-de-scrape-pour-la-ci-uniquement
         run: |
           python - <<'PY'
           from app.core.config import Settings
