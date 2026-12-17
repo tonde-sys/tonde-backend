@@ -40,3 +40,14 @@ from app.models.feedback import (                        # noqa: F401
 )
 from app.models.user_device import UserDevice           # noqa: F401  B1bis : multi-appareils
 from app.models.legal_document import LegalDocument      # noqa: F401  Pages légales éditables
+from app.models.slot import (                         # noqa: F401  Lot B : créneaux + réservations
+    Slot,
+    SlotStatus,
+    Booking,
+    BookingStatus,
+    ACTIVE_BOOKING_STATUSES,
+)
+from app.models.org_module import OrgModule            # noqa: F401  Lot B : RBAC modules institution
+from app.models.user_module_permission import (          # noqa: F401  Lot B : RBAC permissions par module
+    UserModulePermission,
+)
