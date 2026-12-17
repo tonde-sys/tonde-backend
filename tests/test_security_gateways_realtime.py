@@ -38,7 +38,11 @@ STRONG_SECRET = "a" * 8 + "b" * 8 + "c" * 8 + "d" * 8 + "e" * 8   # 40 caractèr
 def make_settings(**overrides) -> Settings:
     """Construit des Settings isolés (ni .env ni variables d'environnement du processus)."""
     values = dict(DATABASE_URL="postgresql+asyncpg://u:p@h/db", JWT_SECRET_KEY=STRONG_SECRET,
-                  ENVIRONMENT="development", DEBUG=True)
+                  ENVIRONMENT="development", DEBUG=True,
+                  # /metrics exige un token hors development (garde-fou ajouté
+                  # avec l'observabilité) : on le fournit par défaut aux tests
+                  # de configuration de production.
+                  METRICS_TOKEN="token-de-test-pour-les-configs")
     values.update(overrides)
     return Settings(_env_file=None, **values)
 
