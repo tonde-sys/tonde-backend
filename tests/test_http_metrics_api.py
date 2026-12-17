@@ -57,11 +57,28 @@ async def test_metrics_requires_token(metrics_client, metrics_token):
 
 
 @pytest.mark.asyncio
-async def test_metrics_rejects_wrong_token(metrics_client, metrics_token):
-    """Un mauvais token ne doit pas donner plus d'information qu'une absence."""
-    response = await metrics_client.get("/metrics", headers=_bearer("mauvais-token"))
+@pytest.mark.parametrize("header", [
+    "Bearer mauvais-token",
+    "bearer token-de-test-metrics",   # casse du schéma acceptée (RFC 7235)
+    "Bearer  token-de-test-metrics",  # double espace → 401
+    "Bearer ",                        # token vide
+])
+async def test_metrics_rejects_invalid_tokens(metrics_client, metrics_token, header):
+    """Fail-closed sur toutes les variantes, sans jamais lever de 500."""
+    response = await metrics_client.get("/metrics", headers={"Authorization": header})
 
     assert response.status_code == 401
+
+
+def test_non_ascii_token_is_rejected_without_500(monkeypatch):
+    """Un token non-ASCII ne doit pas lever TypeError dans compare_digest."""
+    from fastapi import HTTPException
+    from app.routers.metrics import require_metrics_token
+
+    monkeypatch.setattr("app.routers.metrics.settings.METRICS_TOKEN", "secret")
+    with pytest.raises(HTTPException) as exc:
+        require_metrics_token(authorization="Bearer tokén")
+    assert exc.value.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -89,3 +106,30 @@ def test_production_requires_metrics_token():
             METRICS_TOKEN="",
             _env_file=None,
         )
+
+
+def test_staging_requires_metrics_token():
+    """M-01 : staging avec un token vide rendrait /metrics public."""
+    with pytest.raises(ValidationError, match="METRICS_TOKEN"):
+        Settings(
+            ENVIRONMENT="staging",
+            DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
+            JWT_SECRET_KEY="a" * 48,
+            DEBUG=False,
+            METRICS_TOKEN="",
+            _env_file=None,
+        )
+
+
+def test_metrics_token_must_be_strong():
+    """M-02 : un token court ou connu ne doit pas passer l'audit."""
+    for token in ("a", "token", "CHANGE_ME_TOKEN_SCRAPE"):
+        with pytest.raises(ValidationError, match="METRICS_TOKEN"):
+            Settings(
+                ENVIRONMENT="production",
+                DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
+                JWT_SECRET_KEY="a" * 48,
+                DEBUG=False,
+                METRICS_TOKEN=token,
+                _env_file=None,
+            )

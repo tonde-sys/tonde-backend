@@ -60,13 +60,21 @@ def test_render_prometheus_after_traffic():
     assert 'tonde_application_errors_total{source="not_found"} 0' in text
 
 
-def test_render_prometheus_stable_between_calls():
-    """Rendre deux fois sans événement ne doit rien changer (pas de timestamp qui bouge)."""
+def test_counter_families_stable_between_calls():
+    """Les compteurs ne bougent pas entre deux rendus sans événement.
+
+    L'uptime est un gauge qui augmente normalement avec le temps : on exclut
+    volontairement sa ligne de la comparaison (sinon le test serait flaky
+    dès qu'une frontière de seconde est franchie).
+    """
     metrics = RequestMetrics()
     metrics.record(200)
     metrics.record_error("unhandled")
 
-    assert render_prometheus(metrics) == render_prometheus(metrics)
+    def counters_only(text: str) -> list[str]:
+        return [line for line in text.splitlines() if "uptime_seconds" not in line]
+
+    assert counters_only(render_prometheus(metrics)) == counters_only(render_prometheus(metrics))
 
 
 def test_render_does_not_mutate_counters():
