@@ -1,11 +1,14 @@
 """Garde-fous du CLI de purge (scripts/purge.py).
 
 Un script de suppression est dangereux par défaut : ces tests vérifient que
-les décisions de sécurité sont prises avant toute connexion à la base —
-  - `--apply` sans `--confirm-database` refusé ;
-  - `--confirm-database` erroné refusé ;
-  - une date butoir invalide refusée ;
-  - les noms de tables sont validés (pas de nom arbitraire injecté).
+les décisions de sécurité sont prises avant toute transaction d'écriture —
+  - `--apply` sans `--confirm-database` est refusé ;
+  - `--confirm-database` erroné est refusé ;
+  - le mode dry-run est le défaut ;
+  - seules les trois tables autorisées par le document sont acceptées.
+
+Ces règles viennent de docs/CHARLE-TACHES.md §7-§8 et de la convention
+`scripts/qape_backfill.py` (apply + confirmation explicite de la base).
 """
 from __future__ import annotations
 
@@ -15,48 +18,51 @@ import pytest
 def test_apply_requires_confirm_database():
     from scripts.purge import build_parser, validate_args
 
-    args = build_parser().parse_args([
-        "--apply", "--cutoff", "2026-01-01T00:00:00+00:00"
-    ])
+    args = build_parser().parse_args(["--apply"])
     with pytest.raises(SystemExit, match="confirm-database"):
-        validate_args(args)
+        validate_args(args, database="tonde_db")
 
 
-def test_apply_refuses_wrong_confirm_database(monkeypatch):
-    from scripts.purge import build_parser, validate_args
-
-    monkeypatch.setattr("scripts.purge._current_database", lambda: "production")
-    args = build_parser().parse_args([
-        "--apply", "--cutoff", "2026-01-01T00:00:00+00:00",
-        "--confirm-database", "staging",
-    ])
-    with pytest.raises(SystemExit, match="confirm-database"):
-        validate_args(args)
-
-
-def test_invalid_cutoff_is_rejected():
+def test_apply_refuses_wrong_confirm_database():
     from scripts.purge import build_parser, validate_args
 
     args = build_parser().parse_args([
-        "--cutoff", "pas-une-date",
+        "--apply", "--confirm-database", "staging",
     ])
-    with pytest.raises(SystemExit, match="cutoff"):
-        validate_args(args)
+    with pytest.raises(SystemExit, match="confirm-database"):
+        validate_args(args, database="production")
+
+
+def test_apply_accepts_matching_database():
+    from scripts.purge import build_parser, validate_args
+
+    args = build_parser().parse_args([
+        "--apply", "--confirm-database", "tonde_db",
+    ])
+    validate_args(args, database="tonde_db")
 
 
 def test_unknown_table_is_rejected():
-    from scripts.purge import build_parser, validate_args
+    from scripts.purge import build_parser
 
-    args = build_parser().parse_args([
-        "--table", "users", "--cutoff", "2026-01-01T00:00:00+00:00",
-    ])
-    with pytest.raises(SystemExit, match="table"):
-        validate_args(args)
+    # argparse refuse un nom hors de la liste avant même validate_args :
+    # c'est le premier garde-fou, et il mentionne la table invalide.
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--table", "users"])
 
 
 def test_dry_run_is_default():
-    from scripts.purge import build_parser
+    from scripts.purge import build_parser, validate_args
 
     args = build_parser().parse_args([])
     assert args.apply is False
     assert args.table == "all"
+    validate_args(args, database="tonde_db")
+
+
+def test_batch_size_rejects_zero():
+    from scripts.purge import build_parser, validate_args
+
+    args = build_parser().parse_args(["--batch-size", "0"])
+    with pytest.raises(SystemExit, match="batch-size"):
+        validate_args(args, database="tonde_db")
