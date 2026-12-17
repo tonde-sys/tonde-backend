@@ -6,6 +6,7 @@ Revises: 027_counter_services
 """
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 
 revision = "028_slots_and_bookings"
@@ -15,6 +16,22 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Libellés d'ENUM en majuscules : SQLAlchemy persiste les NOMS des membres
+    # ('AVAILABLE'), pas leurs valeurs ('available'). Cf. migration 021.
+    # `create_type=False` : le type est créé une seule fois explicitement.
+    slot_status_enum = postgresql.ENUM(
+        "AVAILABLE", "BOOKED", "OCCUPIED", "CLOSED",
+        name="slotstatus",
+        create_type=False,
+    )
+    booking_status_enum = postgresql.ENUM(
+        "PENDING", "CONFIRMED", "CANCELLED", "ABSENT", "COMPLETED",
+        name="bookingstatus",
+        create_type=False,
+    )
+    slot_status_enum.create(op.get_bind(), checkfirst=True)
+    booking_status_enum.create(op.get_bind(), checkfirst=True)
+
     # ── Table slots ─────────────────────────────────────────────────────────
     op.create_table(
         "slots",
@@ -25,7 +42,7 @@ def upgrade() -> None:
         sa.Column("date", sa.Date(), nullable=False),
         sa.Column("start_time", sa.String(5), nullable=False),
         sa.Column("end_time", sa.String(5), nullable=False),
-        sa.Column("status", sa.String(20), nullable=False, server_default="available"),
+        sa.Column("status", slot_status_enum, nullable=False, server_default="AVAILABLE"),
         sa.Column("capacity", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("booked_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
@@ -54,7 +71,7 @@ def upgrade() -> None:
         sa.Column("customer_name", sa.String(200), nullable=False),
         sa.Column("customer_phone", sa.String(20), nullable=True),
         sa.Column("customer_email", sa.String(255), nullable=True),
-        sa.Column("status", sa.String(20), nullable=False, server_default="pending"),
+        sa.Column("status", booking_status_enum, nullable=False, server_default="PENDING"),
         sa.Column("notes", sa.String(500), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
@@ -74,3 +91,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("bookings")
     op.drop_table("slots")
+    postgresql.ENUM(name="bookingstatus").drop(op.get_bind(), checkfirst=True)
+    postgresql.ENUM(name="slotstatus").drop(op.get_bind(), checkfirst=True)
