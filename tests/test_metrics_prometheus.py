@@ -105,6 +105,19 @@ def test_scrapes_beyond_total_are_reported_not_silently_clamped():
     assert metrics.scrape_mismatch == 1
 
 
+def test_scrape_mismatch_logs_a_warning(caplog):
+    """Finding 2 bis : l'anomalie doit aussi passer dans les logs, pas seulement Prometheus."""
+    import logging
+
+    metrics = RequestMetrics()
+    metrics.record(200)
+    with caplog.at_level(logging.WARNING, logger="app.core.metrics"):
+        metrics.record_metrics_scrape()
+        metrics.record_metrics_scrape()
+
+    assert any("scrape" in record.message.lower() for record in caplog.records)
+
+
 def test_scrape_is_not_counted_as_request():
     """La scrape /metrics passe par le middleware, puis le routeur l'annule.
 

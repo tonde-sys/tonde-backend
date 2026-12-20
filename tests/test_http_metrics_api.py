@@ -65,6 +65,21 @@ async def test_unauthorized_response_is_not_cacheable(metrics_client):
 
 
 @pytest.mark.asyncio
+async def test_failed_auth_counts_as_4xx_not_as_scrape(metrics_client):
+    """Finding 4 : un 401 est du trafic 4xx, pas une scrape réussie."""
+    from app.core.metrics import request_metrics
+
+    before_4xx = request_metrics.by_status_class.get("4xx", 0)
+    before_scrapes = request_metrics.metrics_scrapes
+
+    response = await metrics_client.get("/metrics")  # sans token → 401
+
+    assert response.status_code == 401
+    assert request_metrics.by_status_class.get("4xx", 0) == before_4xx + 1
+    assert request_metrics.metrics_scrapes == before_scrapes
+
+
+@pytest.mark.asyncio
 async def test_dev_with_empty_token_is_public(metrics_client, monkeypatch):
     """Finding 5 : en développement, un token vide laisse la route lisible."""
     monkeypatch.setattr("app.routers.metrics.settings.METRICS_TOKEN", "")
