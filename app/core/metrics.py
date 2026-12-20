@@ -5,8 +5,11 @@ Alimente /health/detailed : requêtes par minute, répartition des codes HTTP, u
 Volontairement simple (pas de dépendance, pas d'appel réseau) : chaque instance
 expose ses propres chiffres, un outil de monitoring les agrège.
 """
+import logging
 import time
 from collections import Counter, deque
+
+logger = logging.getLogger(__name__)
 
 # Sources d'incidents exposées dans /metrics. Les trois séries sont toujours
 # émises, même à zéro : une série qui apparaît/disparaît casse les graphes et
@@ -59,6 +62,14 @@ class RequestMetrics:
         self.metrics_scrapes += 1
         if self.metrics_scrapes > self.total_requests:
             self.scrape_mismatch += 1
+            # Une série Prometheus suffit pour une alerte, mais un warning
+            # laisse aussi une trace immédiate dans les logs de l'instance.
+            logger.warning(
+                "Scrapes /metrics désynchronisées du total HTTP "
+                "(scrapes=%s, requêtes=%s)",
+                self.metrics_scrapes,
+                self.total_requests,
+            )
 
     def requests_last_minute(self) -> int:
         """Nombre de requêtes sur les 60 dernières secondes."""

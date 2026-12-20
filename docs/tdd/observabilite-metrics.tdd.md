@@ -66,6 +66,7 @@ Deux agents ECC en amont : `code-explorer` (inventaire des compteurs) et `archit
 
 - +17 tests par rapport à la branche de base (744 → 761 collectés ; 767 passés après les correctifs ECC finaux), aucun nouveau skip.✓ Vérifié en rejouant la suite au commit de base `58034f1` dans un worktree détaché.
 - Deuxième passe ECC (agent vérificateur) : M-03 (`Cache-Control: no-store` étendu aux 401) et Finding 2 (nouvelle série `tonde_metrics_scrape_mismatch_total` au lieu d'un `max(0, …)` silencieux) appliqués en `2077540` (RED) → `5ef40b2` (GREEN).
+- Troisième passe (contrôle final) : Finding 4 documenté et testé — un 401 vers `/metrics` est compté comme trafic `4xx`, pas comme une scrape (`record_metrics_scrape()` n'est appelé que sur la réponse 200). Finding 2 bis : la désynchronisation émet aussi un `logger.warning`, pas seulement une métrique. `c0b1d81` (RED) → commit GREEN suivant.
 - Les 3 tests HTTP utilisent un client ASGI minimal plutôt que la fixture `api` (qui exige une vraie Redis sur le port 6380, absente du poste de dev). La CI avec Redis exécute la pile complète.
 - `RequestMetrics` reste en mémoire par instance, non verrouillé : chaque worker uvicorn a ses propres compteurs ; l'agrégation se fait côté Prometheus (comme le documente déjà `app/core/metrics.py`). Aucun état Redis partagé ajouté.
 - « Remontée d'erreurs » = compteurs + timestamp exposés dans `/metrics` ; pas de webhook/Sentry (nouvelle dépendance réseau → règle 5, question posée en PR).
