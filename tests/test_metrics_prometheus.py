@@ -105,17 +105,28 @@ def test_scrapes_beyond_total_are_reported_not_silently_clamped():
     assert metrics.scrape_mismatch == 1
 
 
-def test_scrape_mismatch_logs_a_warning(caplog):
-    """Finding 2 bis : l'anomalie doit aussi passer dans les logs, pas seulement Prometheus."""
-    import logging
+def test_scrape_mismatch_logs_a_warning(monkeypatch):
+    """Finding 2 bis : l'anomalie doit aussi passer dans les logs, pas seulement Prometheus.
 
-    metrics = RequestMetrics()
+    On patch le logger du module plutôt que d'utiliser `caplog` : la suite
+    complète reconfigure le logging global (configure_logging), ce qui rend
+    caplog dépendant de l'ordre des tests — exactement le type de flakiness
+    qu'on veut éviter.
+    """
+    from unittest.mock import Mock
+
+    import app.core.metrics as metrics_module
+
+    mocked_logger = Mock()
+    monkeypatch.setattr(metrics_module, "logger", mocked_logger)
+
+    metrics = metrics_module.RequestMetrics()
     metrics.record(200)
-    with caplog.at_level(logging.WARNING, logger="app.core.metrics"):
-        metrics.record_metrics_scrape()
-        metrics.record_metrics_scrape()
+    metrics.record_metrics_scrape()
+    metrics.record_metrics_scrape()
 
-    assert any("scrape" in record.message.lower() for record in caplog.records)
+    mocked_logger.warning.assert_called_once()
+    assert "scrapes" in mocked_logger.warning.call_args.args[0].lower()
 
 
 def test_scrape_is_not_counted_as_request():
