@@ -57,6 +57,25 @@ async def test_metrics_requires_token(metrics_client, metrics_token):
 
 
 @pytest.mark.asyncio
+async def test_unauthorized_response_is_not_cacheable(metrics_client):
+    """M-03 : un 401 mis en cache bloquerait un scrapeur après rotation du token."""
+    response = await metrics_client.get("/metrics")
+
+    assert response.headers.get("cache-control") == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_dev_with_empty_token_is_public(metrics_client, monkeypatch):
+    """Finding 5 : en développement, un token vide laisse la route lisible."""
+    monkeypatch.setattr("app.routers.metrics.settings.METRICS_TOKEN", "")
+    monkeypatch.setattr("app.routers.metrics.settings.ENVIRONMENT", "development")
+
+    response = await metrics_client.get("/metrics")
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("header", [
     "Bearer mauvais-token",
     "Bearer  token-de-test-metrics",  # double espace → 401

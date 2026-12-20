@@ -89,6 +89,21 @@ def test_render_does_not_mutate_counters():
     assert (metrics.total_requests, dict(metrics.by_status_class)) == before
 
 
+def test_scrapes_beyond_total_are_reported_not_silently_clamped():
+    """Finding 2 : si les scrapes dépassent le total, on ne doit pas le masquer.
+
+    `max(0, …)` tronquait silencieusement la valeur à 0. On exige un compteur
+    d'incohérence exposé, pour qu'un opérateur voie que le mécanisme
+    d'exclusion s'est désynchronisé au lieu de lire un total faux.
+    """
+    metrics = RequestMetrics()
+    metrics.record(200)  # 1 requête réelle
+    metrics.record_metrics_scrape()
+    metrics.record_metrics_scrape()  # 2 scrapes > 1 requête
+
+    assert metrics.scrape_mismatch == 1
+
+
 def test_scrape_is_not_counted_as_request():
     """La scrape /metrics passe par le middleware, puis le routeur l'annule.
 
