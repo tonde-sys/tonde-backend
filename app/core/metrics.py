@@ -28,6 +28,9 @@ class RequestMetrics:
         self.error_counts: Counter[str] = Counter({s: 0 for s in ERROR_SOURCES})
         self.last_error_at: dict[str, float] = {s: 0.0 for s in ERROR_SOURCES}
         self.metrics_scrapes = 0
+        # Décompte des incohérences entre scrapes et requêtes réelles : sans
+        # lui, un max(0, …) masquerait silencieusement un total faux.
+        self.scrape_mismatch = 0
 
     def record(self, status_code: int) -> None:
         """Enregistre une requête terminée avec son code HTTP."""
@@ -54,6 +57,8 @@ class RequestMetrics:
         augmenterait `total_requests` d'une unité.
         """
         self.metrics_scrapes += 1
+        if self.metrics_scrapes > self.total_requests:
+            self.scrape_mismatch += 1
 
     def requests_last_minute(self) -> int:
         """Nombre de requêtes sur les 60 dernières secondes."""
@@ -112,6 +117,12 @@ def render_prometheus(metrics: RequestMetrics) -> str:
         "Secondes depuis le démarrage de cette instance.",
         "gauge",
         [("", metrics.uptime_seconds())],
+    )
+    family(
+        "tonde_metrics_scrape_mismatch_total",
+        "Scrapes signalées sans requête HTTP correspondante, 0 si cohérent.",
+        "counter",
+        [("", metrics.scrape_mismatch)],
     )
     family(
         "tonde_application_errors_total",

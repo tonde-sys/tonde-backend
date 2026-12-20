@@ -30,10 +30,15 @@ def require_metrics_token(authorization: str | None = Header(default=None)) -> N
     expected = settings.METRICS_TOKEN
 
     def _unauthorized(message: str) -> HTTPException:
+        # Un proxy qui mettrait en cache un 401 bloquerait le scrapeur après
+        # une rotation de token — la même directive que sur la réponse 200.
         return HTTPException(
             status_code=401,
             detail={"code": "METRICS_UNAUTHORIZED", "message": message},
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={
+                "WWW-Authenticate": "Bearer",
+                "Cache-Control": "no-store",
+            },
         )
 
     if not expected:

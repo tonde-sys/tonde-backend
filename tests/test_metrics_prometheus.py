@@ -34,6 +34,7 @@ def test_render_prometheus_empty_metrics():
         "tonde_http_responses_total",
         "tonde_http_requests_last_minute",
         "tonde_process_uptime_seconds",
+        "tonde_metrics_scrape_mismatch_total",
         "tonde_application_errors_total",
         "tonde_last_error_timestamp_seconds",
     ):
