@@ -117,15 +117,48 @@ async def test_proprietaire_peut_lire_son_rdv(db_session):
 # ── Garantie 2 : le staff garde l'accès ──────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_staff_peut_lire_un_rdv_sans_limite_de_propriete(db_session):
+async def test_staff_peut_lire_un_rdv_de_sa_branche(db_session):
     owner = await _make_user(db_session, UserRole.CLIENT)
     ctx = await _seed_slot_and_booking(db_session, owner=owner)
 
     booking = await BookingService(db_session).get_booking(
-        ctx["org"].id, ctx["booking"].id, staff_bypass=True
+        ctx["org"].id, ctx["booking"].id,
+        staff_bypass=True, branch_id=ctx["branch"].id,
     )
 
     assert booking.id == ctx["booking"].id
+
+
+@pytest.mark.asyncio
+async def test_staff_ne_peut_pas_lire_un_rdv_dune_autre_branche(db_session):
+    """F1 : le staff branch ne doit pas voir un RDV d'une autre agence de l'org."""
+    owner = await _make_user(db_session, UserRole.CLIENT)
+    ctx = await _seed_slot_and_booking(db_session, owner=owner)
+
+    with pytest.raises(HTTPException) as exc:
+        await BookingService(db_session).get_booking(
+            ctx["org"].id, ctx["booking"].id,
+            staff_bypass=True, branch_id=_uid("autre-branche"),
+        )
+
+    assert exc.value.status_code == 404
+    assert exc.value.detail["code"] == "BOOKING_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_reservation_refuse_un_service_id_etranger_au_creneau(db_session):
+    """F2 : les valeurs branch/service doivent venir du créneau, pas du client."""
+    owner = await _make_user(db_session, UserRole.CLIENT)
+    ctx = await _seed_slot_and_booking(db_session, owner=owner)
+
+    with pytest.raises(HTTPException) as exc:
+        await BookingService(db_session).create_booking(
+            ctx["org"].id, ctx["branch"].id, _uid("service-etranger"),
+            ctx["slot"].id, owner.id, _request(),
+        )
+
+    assert exc.value.status_code == 404
+    assert exc.value.detail["code"] == "SLOT_NOT_FOUND"
 
 
 # ── Garantie 3 : annulation protégée ─────────────────────────────────────────
