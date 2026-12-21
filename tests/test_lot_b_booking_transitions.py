@@ -60,7 +60,7 @@ async def test_cancel_terminal_booking_is_refused(db_session, terminal):
     await db_session.commit()
 
     with pytest.raises(HTTPException) as caught:
-        await BookingService(db_session).cancel_booking(org.id, booking.id)
+        await BookingService(db_session).cancel_booking(org.id, booking.id, internal=True)
 
     assert caught.value.status_code == 409
     assert _code_of(caught.value) == "BOOKING_NOT_CANCELLABLE"
@@ -81,7 +81,7 @@ async def test_cancel_fait_un_seul_commit(db_session, db_engine):
         def _count(_session):
             commits.append(1)
 
-        await BookingService(session).cancel_booking(org.id, booking.id)
+        await BookingService(session).cancel_booking(org.id, booking.id, internal=True)
 
     assert len(commits) == 1, f"attendu 1 commit, observé {len(commits)}"
 
@@ -92,9 +92,9 @@ async def test_double_cancel_ne_libere_pas_deux_fois(db_session):
     org, slot, booking = await _make_booking(db_session)
     svc = BookingService(db_session)
 
-    await svc.cancel_booking(org.id, booking.id)
+    await svc.cancel_booking(org.id, booking.id, internal=True)
     with pytest.raises(HTTPException):
-        await svc.cancel_booking(org.id, booking.id)
+        await svc.cancel_booking(org.id, booking.id, internal=True)
 
     await db_session.refresh(slot)
     assert slot.booked_count == 0

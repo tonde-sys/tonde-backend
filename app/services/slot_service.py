@@ -40,7 +40,10 @@ class SlotService:
             select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
         )
         if slot is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Créneau introuvable")
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
+            )
         return slot
 
     async def create_slot(

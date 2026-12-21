@@ -33,7 +33,10 @@ class BookingService:
         slot = await self.db.scalar(
             select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
         )
-        if slot is None:
+        if slot is None or slot.branch_id != branch_id or slot.service_id != service_id:
+            # On dérive branch/service du créneau : accepter des valeurs venues
+            # du client permettrait d'étiqueter un RDV d'une autre agence et
+            # de fausser les statistiques périmétrées par branch/service.
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND,
                 {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
@@ -98,6 +101,7 @@ class BookingService:
         user_id: str | None = None,
         staff_bypass: bool = False,
         internal: bool = False,
+        branch_id: str | None = None,
     ) -> Booking:
         """Lit un RDV, réservé à son propriétaire sauf accès staff explicite.
 
@@ -105,9 +109,13 @@ class BookingService:
         client) : un 403 confirmerait l'existence du RDV et permettrait
         d'énumérer lesidentifiants des clients.
         """
-        booking = await self.db.scalar(
-            select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
-        )
+        query = select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
+        if branch_id is not None:
+            # Le périmètre branch est vérifié ici, pas seulement dans le router :
+            # sinon un SUPERVISOR pourrait lire un RDV d'une autre agence de
+            # sa propre organisation en changeant le branch_id de l'URL.
+            query = query.where(Booking.branch_id == branch_id)
+        booking = await self.db.scalar(query)
         if booking is None or (
             not (staff_bypass or internal)
             and (user_id is None or booking.user_id != user_id)
@@ -156,16 +164,19 @@ class BookingService:
         *,
         user_id: str | None = None,
         staff_bypass: bool = False,
+        branch_id: str | None = None,
+        internal: bool = False,
     ) -> Booking:
+        # Fail-closed : un appelant qui omet user_id et staff_bypass n'obtient
+        # pas un accès implicite. Les tâches internes passent `internal=True`
+        # explicitement (jamais dérivé de l'absence de user_id).
         booking = await self.get_booking(
             org_id,
             booking_id,
             user_id=user_id,
             staff_bypass=staff_bypass,
-            # Les appels service directs (tests, tâches internes) n'ont pas de
-            # current_user : la propriété est vérifiée par le router quand
-            # elle doit l'être, pas ici.
-            internal=user_id is None and not staff_bypass,
+            branch_id=branch_id,
+            internal=internal,
         )
         if booking.status not in ACTIVE_BOOKING_STATUSES:
             raise HTTPException(
@@ -180,9 +191,12 @@ class BookingService:
         return booking
 
     async def _transition(
-        self, org_id: str, booking_id: str, new_status: BookingStatus
+        self, org_id: str, booking_id: str, new_status: BookingStatus,
+        branch_id: str | None = None,
     ) -> Booking:
-        booking = await self.get_booking(org_id, booking_id, internal=True)
+        booking = await self.get_booking(
+            org_id, booking_id, internal=True, branch_id=branch_id
+        )
         if booking.status not in ACTIVE_BOOKING_STATUSES:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
