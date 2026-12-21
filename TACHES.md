@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 21/12/2026 | Lots 1 à 4 livrés, `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 21/12/2026 | Lots 1 à 5 livrés, `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -160,8 +160,13 @@ ne se branche qu'après vérification : tests verts, imports publics identiques.
   `_get_callable_counter`, `_verify_agent_assignment`, `_assert_counter_free`,
   `_assert_staff_can_handle`, `_assert_staff_in_branch`). `TicketService` hérite du mixin.
   Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
+- Lot 5 — `app/services/tickets/responses.py` (`TicketResponsesMixin` : `_build_response`,
+  `_fill_eta_metadata`, `_fill_context_names`, `_fill_context_names_bulk`, `_fill_client_identity`).
+  `TicketService` hérite du mixin. Les appels Redis de `_build_response` passent par la façade
+  pour rester compatibles avec les tests qui patchent `app.services.ticket_service.<redis>`.
+  Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
 
-Taille de `ticket_service.py` après le lot 4 : ~3 830 lignes (4 318 au départ).
+Taille de `ticket_service.py` après le lot 5 : ~3 613 lignes (4 318 au départ).
 
 **Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
 1. `responses.py` : `_build_response`, `_fill_eta_metadata`, `_fill_context_names`,
