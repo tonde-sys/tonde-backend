@@ -26,6 +26,7 @@ Source : rapport d'exploration des modules RDV/slots (16 endpoints) + plans de d
 | Concurrence/capacité | `tests/test_lot_b_booking_concurrency.py` (2) | 2 bookings au lieu d'1 ; `capacity=3` refusé au 2ᵉ | 2 passés | `006110f` → `c1ff26e` |
 | Transitions/atomicité | `tests/test_lot_b_booking_transitions.py` (4) | `404` au lieu de `409` ; 2 commits | 4 passés | (intégré dans `fd467be`) |
 | generate | `tests/test_lot_b_generate.py` (2) | route non dépréciée | 2 passés | `e898d6e` → `ccce2e5` |
+| Revue sécurité F1/F2 | `tests/test_lot_b_bookings_idor.py` (+2) | `unexpected keyword argument 'branch_id'` ; 409 au lieu de 404 | 2 passés | `a8005ff` → commit GREEN suivant |
 
 ## Garanties
 
