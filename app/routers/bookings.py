@@ -9,12 +9,12 @@ visiteur via get_current_user pour "mine" et annulation.
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.access import assert_branch_access
+from app.core.access import ROLE_RANK, assert_branch_access
 from app.core.database import get_db
 from app.core.deps import get_current_supervisor, get_current_user
 from app.models.slot import BookingStatus
-from app.models.user import User
-from app.schemas.slot import BookingCreateRequest
+from app.models.user import User, UserRole
+from app.schemas.slot import BookingCreateRequest, BookingResponse
 from app.services.booking_service import BookingService
 
 router = APIRouter()
@@ -50,7 +50,7 @@ async def list_bookings(
     bookings = await BookingService(db).list_bookings(
         org_id, branch_id, status_filter, date_filter, service_id
     )
-    return {"success": True, "data": [b.__dict__ for b in bookings]}
+    return {"success": True, "data": [BookingResponse.model_validate(b).model_dump() for b in bookings]}
 
 
 @router.get("/mine", summary="Mes réservations")
@@ -60,28 +60,47 @@ async def my_bookings(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     bookings = await BookingService(db).list_my_bookings(org_id, current_user.id)
-    return {"success": True, "data": [b.__dict__ for b in bookings]}
+    return {"success": True, "data": [BookingResponse.model_validate(b).model_dump() for b in bookings]}
 
 
 @router.get("/{booking_id}", summary="Détail d'une réservation")
 async def get_booking(
     org_id: str,
+    branch_id: str,
     booking_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    booking = await BookingService(db).get_booking(org_id, booking_id)
-    return {"success": True, "data": booking.__dict__}
+    service = BookingService(db)
+    if ROLE_RANK[current_user.role] >= ROLE_RANK[UserRole.SUPERVISOR]:
+        await assert_branch_access(db, current_user, org_id, branch_id)
+        # Le staff est borné à sa branche (le service filtre Booking.branch_id).
+        booking = await service.get_booking(
+            org_id, booking_id, staff_bypass=True, branch_id=branch_id
+        )
+    else:
+        # Un client ne voit QUE son propre RDV (le service répond 404 sinon,
+        # pour ne pas révéler l'existence d'un RDV d'autrui).
+        booking = await service.get_booking(org_id, booking_id, user_id=current_user.id)
+    return {"success": True, "data": BookingResponse.model_validate(booking).model_dump()}
 
 
 @router.post("/{booking_id}/cancel", summary="Annuler une réservation")
 async def cancel_booking(
     org_id: str,
+    branch_id: str,
     booking_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    booking = await BookingService(db).cancel_booking(org_id, booking_id)
+    service = BookingService(db)
+    if ROLE_RANK[current_user.role] >= ROLE_RANK[UserRole.SUPERVISOR]:
+        await assert_branch_access(db, current_user, org_id, branch_id)
+        booking = await service.cancel_booking(
+            org_id, booking_id, staff_bypass=True, branch_id=branch_id
+        )
+    else:
+        booking = await service.cancel_booking(org_id, booking_id, user_id=current_user.id)
     return {"success": True, "data": {"id": booking.id, "status": booking.status.value}, "message": "Réservation annulée"}
 
 
@@ -94,7 +113,7 @@ async def confirm_booking(
     current_user: User = Depends(get_current_supervisor),
 ) -> dict:
     await assert_branch_access(db, current_user, org_id, branch_id)
-    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.CONFIRMED)
+    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.CONFIRMED, branch_id=branch_id)
     return {"success": True, "data": {"id": booking.id, "status": booking.status.value}}
 
 
@@ -107,7 +126,7 @@ async def mark_absent(
     current_user: User = Depends(get_current_supervisor),
 ) -> dict:
     await assert_branch_access(db, current_user, org_id, branch_id)
-    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.ABSENT)
+    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.ABSENT, branch_id=branch_id)
     return {"success": True, "data": {"id": booking.id, "status": booking.status.value}}
 
 
@@ -120,7 +139,7 @@ async def complete_booking(
     current_user: User = Depends(get_current_supervisor),
 ) -> dict:
     await assert_branch_access(db, current_user, org_id, branch_id)
-    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.COMPLETED)
+    booking = await BookingService(db)._transition(org_id, booking_id, BookingStatus.COMPLETED, branch_id=branch_id)
     return {"success": True, "data": {"id": booking.id, "status": booking.status.value}}
 
 
@@ -133,5 +152,5 @@ async def remind_booking(
     current_user: User = Depends(get_current_supervisor),
 ) -> dict:
     await assert_branch_access(db, current_user, org_id, branch_id)
-    booking = await BookingService(db).get_booking(org_id, booking_id)
+    booking = await BookingService(db).get_booking(org_id, booking_id, staff_bypass=True, branch_id=branch_id)
     return {"success": True, "data": {"id": booking.id}, "message": "Rappel envoyé"}

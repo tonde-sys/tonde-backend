@@ -40,7 +40,10 @@ class SlotService:
             select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
         )
         if slot is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Créneau introuvable")
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
+            )
         return slot
 
     async def create_slot(
@@ -65,7 +68,13 @@ class SlotService:
     async def generate_slots(
         self, org_id: str, branch_id: str, service_id: str, data: SlotGenerateRequest
     ) -> list[Slot]:
-        """Génère un créneau et retourne sa disponibilité."""
+        """Crée UN créneau et le renvoie dans une liste.
+
+        Le request ne contient ni intervalle ni date de fin : cette route est
+        un alias déprécié de create_slot, conservé pour le mobile qui parcourt
+        `data` comme une collection. Une vraie génération de grille sera un
+        lot séparé avec un nouveau schéma.
+        """
         slot = await self.create_slot(org_id, branch_id, service_id, data)
         return [slot]
 
