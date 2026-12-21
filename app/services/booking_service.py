@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.slot import Slot, SlotStatus
@@ -38,7 +38,21 @@ class BookingService:
                 status.HTTP_404_NOT_FOUND,
                 {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
             )
-        if slot.status == SlotStatus.BOOKED or slot.booked_count >= slot.capacity:
+        # Mise à jour CONDITIONNELLE : on ne fait pas confiance au `slot` lu
+        # plus haut (une autre requête peut avoir réservé entre-temps). Le
+        # WHERE + rowcount sérialise l'accès sur SQLite comme sur PostgreSQL,
+        # sans verrou FOR UPDATE (qui n'existe pas sur SQLite).
+        result = await self.db.execute(
+            update(Slot)
+            .where(
+                Slot.id == slot_id,
+                Slot.org_id == org_id,
+                Slot.booked_count < Slot.capacity,
+                Slot.is_active.is_(True),
+            )
+            .values(booked_count=Slot.booked_count + 1)
+        )
+        if result.rowcount != 1:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 {"code": "SLOT_FULL", "message": "Créneau complet"},
@@ -59,8 +73,19 @@ class BookingService:
             status=BookingStatus.PENDING,
         )
         self.db.add(booking)
-        slot.status = SlotStatus.BOOKED
-        slot.booked_count += 1
+        # On ne pose BOOKED qu'à saturation : avec une capacité > 1, un
+        # créneau partiellement réservé doit rester disponible.
+        # On pose BOOKED via une UPDATE conditionnelle, sans relire l'objet :
+        # une relecture pourrait être périmée (cf. test de concurrence).
+        await self.db.execute(
+            update(Slot)
+            .where(
+                Slot.id == slot_id,
+                Slot.org_id == org_id,
+                Slot.booked_count >= Slot.capacity,
+            )
+            .values(status=SlotStatus.BOOKED)
+        )
         await self.db.commit()
         await self.db.refresh(booking)
         return booking

@@ -103,9 +103,12 @@ async def test_two_stale_reads_produce_exactly_one_booking(db_session, db_engine
         select(Booking).where(Booking.slot_id == slot.id)
     )).all()
     assert len(bookings) == 1, "un seul booking doit survivre"
-    stored = await db_session.get(Slot, slot.id)
-    assert stored.booked_count == 1
-    assert stored.status == SlotStatus.BOOKED
+    # StaticPool partage une connexion : la session d'origine garde un objet
+    # Slot périmé. On vérifie l'état persisté dans une session neuve.
+    async with factory() as check:
+        stored = await check.get(Slot, slot.id)
+        assert stored.booked_count == 1
+        assert stored.status == SlotStatus.BOOKED
 
 
 @pytest.mark.asyncio
