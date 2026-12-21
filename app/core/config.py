@@ -22,6 +22,15 @@ _INSECURE_JWT_SECRETS = {
     "ci-test-secret-key-not-for-production",
 }
 
+# Même principe pour le token de scrape : un placeholder copié depuis un
+# exemple ne doit jamais protéger /metrics en staging ou en production.
+_INSECURE_METRICS_SECRETS = {
+    # "" n'est PAS ici : en développement, un token vide est autorisé et
+    # pratique. Hors development, la règle de longueur (≥ 32) le refuse déjà.
+    "change_me_token_scrape", "token", "changeme",
+    "token-de-scrape-pour-la-ci-uniquement",
+}
+
 
 class Settings(BaseSettings):
     # ── App ───────────────────────────────────────────────────
@@ -31,6 +40,10 @@ class Settings(BaseSettings):
     # Valeurs : development | staging | production
     ENVIRONMENT: str = "development"
     DEBUG: bool = True
+
+    # Token de scrape pour /metrics. Un token dédié évite de donner un JWT
+    # utilisateur (15 min, lié à une personne) à un scrapeur automatique.
+    METRICS_TOKEN: str = ""
 
     # ── Base de données ───────────────────────────────────────
     DATABASE_URL: str
@@ -342,6 +355,18 @@ class Settings(BaseSettings):
                     "JWT_SECRET_KEY trop faible pour cet environnement : "
                     "utilisez au moins 32 caractères aléatoires (openssl rand -hex 32)."
                 )
+
+        if self.ENVIRONMENT != "development" and len(self.METRICS_TOKEN) < 32:
+            raise ValueError(
+                "METRICS_TOKEN trop court : utiliser au moins 32 caractères "
+                "aléatoires (openssl rand -hex 32). C'est un secret d'accès à "
+                "/metrics, pas un mot de passe de confort."
+            )
+        if self.METRICS_TOKEN.lower() in _INSECURE_METRICS_SECRETS:
+            raise ValueError(
+                "METRICS_TOKEN utilise une valeur connue (placeholder) : "
+                "générer une valeur aléatoire avant déploiement."
+            )
 
         if self.ENVIRONMENT == "production":
             problems = []
