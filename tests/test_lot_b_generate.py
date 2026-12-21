@@ -53,7 +53,7 @@ def test_route_generate_est_depreciee_dans_openapi():
 
     route = next(
         r for r in app.routes
-        if getattr(r, "path", "").endswith("/slots/generate")
+        if getattr(r, "path", "").endswith("/branches/{branch_id}/generate")
     )
     assert route.deprecated is True
     assert "alias" in route.summary.lower() or "dépréci" in route.summary.lower()

@@ -65,7 +65,13 @@ class SlotService:
     async def generate_slots(
         self, org_id: str, branch_id: str, service_id: str, data: SlotGenerateRequest
     ) -> list[Slot]:
-        """Génère un créneau et retourne sa disponibilité."""
+        """Crée UN créneau et le renvoie dans une liste.
+
+        Le request ne contient ni intervalle ni date de fin : cette route est
+        un alias déprécié de create_slot, conservé pour le mobile qui parcourt
+        `data` comme une collection. Une vraie génération de grille sera un
+        lot séparé avec un nouveau schéma.
+        """
         slot = await self.create_slot(org_id, branch_id, service_id, data)
         return [slot]
 

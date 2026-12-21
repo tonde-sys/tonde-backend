@@ -48,7 +48,12 @@ async def create_slot(
     return {"success": True, "data": {"id": slot.id, "date": slot.date, "start_time": slot.start_time, "end_time": slot.end_time}}
 
 
-@router.post("/generate", status_code=status.HTTP_201_CREATED, summary="Générer un créneau")
+@router.post(
+    "/generate",
+    status_code=status.HTTP_201_CREATED,
+    deprecated=True,
+    summary="Créer un créneau (alias déprécié de POST /slots)",
+)
 async def generate_slot(
     org_id: str,
     branch_id: str,
