@@ -34,11 +34,15 @@ class BookingService:
             select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
         )
         if slot is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Créneau introuvable")
-        if slot.status == SlotStatus.BOOKED:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Créneau déjà réservé")
-        if slot.booked_count >= slot.capacity:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Créneau complet")
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
+            )
+        if slot.status == SlotStatus.BOOKED or slot.booked_count >= slot.capacity:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "SLOT_FULL", "message": "Créneau complet"},
+            )
 
         booking = Booking(
             id=str(uuid.uuid4()),
@@ -61,12 +65,30 @@ class BookingService:
         await self.db.refresh(booking)
         return booking
 
-    async def get_booking(self, org_id: str, booking_id: str) -> Booking:
+    async def get_booking(
+        self,
+        org_id: str,
+        booking_id: str,
+        *,
+        user_id: str | None = None,
+        staff_bypass: bool = False,
+    ) -> Booking:
+        """Lit un RDV, réservé à son propriétaire sauf accès staff explicite.
+
+        On répond 404 dans les deux cas (ID inexistant OU RDV d'un autre
+        client) : un 403 confirmerait l'existence du RDV et permettrait
+        d'énumérer lesidentifiants des clients.
+        """
         booking = await self.db.scalar(
             select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
         )
-        if booking is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Réservation introuvable")
+        if booking is None or (
+            not staff_bypass and (user_id is None or booking.user_id != user_id)
+        ):
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "BOOKING_NOT_FOUND", "message": "Réservation introuvable"},
+            )
         return booking
 
     async def list_bookings(
@@ -100,10 +122,22 @@ class BookingService:
         )
         return list(rows)
 
-    async def cancel_booking(self, org_id: str, booking_id: str) -> Booking:
-        booking = await self.get_booking(org_id, booking_id)
+    async def cancel_booking(
+        self,
+        org_id: str,
+        booking_id: str,
+        *,
+        user_id: str | None = None,
+        staff_bypass: bool = False,
+    ) -> Booking:
+        booking = await self.get_booking(
+            org_id, booking_id, user_id=user_id, staff_bypass=staff_bypass
+        )
         if booking.status not in ACTIVE_BOOKING_STATUSES:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Réservation déjà terminée")
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_CANCELLABLE", "message": "Réservation déjà terminée"},
+            )
         booking.status = BookingStatus.CANCELLED
         booking.updated_at = datetime.now(timezone.utc)
         await self._release_slot(booking.slot_id)
@@ -116,7 +150,10 @@ class BookingService:
     ) -> Booking:
         booking = await self.get_booking(org_id, booking_id)
         if booking.status not in ACTIVE_BOOKING_STATUSES:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Réservation déjà terminée")
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_CANCELLABLE", "message": "Réservation déjà terminée"},
+            )
         booking.status = new_status
         booking.updated_at = datetime.now(timezone.utc)
         if new_status in (BookingStatus.COMPLETED, BookingStatus.ABSENT):

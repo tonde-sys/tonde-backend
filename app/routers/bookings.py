@@ -9,11 +9,11 @@ visiteur via get_current_user pour "mine" et annulation.
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.access import assert_branch_access
+from app.core.access import ROLE_RANK, assert_branch_access
 from app.core.database import get_db
 from app.core.deps import get_current_supervisor, get_current_user
 from app.models.slot import BookingStatus
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.slot import BookingCreateRequest
 from app.services.booking_service import BookingService
 
@@ -70,7 +70,14 @@ async def get_booking(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    booking = await BookingService(db).get_booking(org_id, booking_id)
+    service = BookingService(db)
+    if ROLE_RANK[current_user.role] >= ROLE_RANK[UserRole.SUPERVISOR]:
+        # Le staff agit dans sa branche : autorisé sur tous les RDV de l'org.
+        booking = await service.get_booking(org_id, booking_id, staff_bypass=True)
+    else:
+        # Un client ne voit QUE son propre RDV (le service répond 404 sinon,
+        # pour ne pas révéler l'existence d'un RDV d'autrui).
+        booking = await service.get_booking(org_id, booking_id, user_id=current_user.id)
     return {"success": True, "data": booking.__dict__}
 
 
@@ -81,7 +88,11 @@ async def cancel_booking(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    booking = await BookingService(db).cancel_booking(org_id, booking_id)
+    service = BookingService(db)
+    if ROLE_RANK[current_user.role] >= ROLE_RANK[UserRole.SUPERVISOR]:
+        booking = await service.cancel_booking(org_id, booking_id, staff_bypass=True)
+    else:
+        booking = await service.cancel_booking(org_id, booking_id, user_id=current_user.id)
     return {"success": True, "data": {"id": booking.id, "status": booking.status.value}, "message": "Réservation annulée"}
 
 
