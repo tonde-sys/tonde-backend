@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 21/12/2026 | Lot 1 livré : `app/services/tickets/time_rules.py` |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 21/12/2026 | Lots 1 à 4 livrés, `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -131,51 +131,61 @@ entière. À coupler avec B-02 (identité portée par le ticket WS).
 
 ### B-04 — Découper `TicketService` par domaine · P1 · 🔵 En cours
 
-**Problème.** `app/services/ticket_service.py` fait ~4 300 lignes. C'est le point unique de
-complexité du backend : toute évolution touche le même fichier, la revue est difficile et le
-risque de régression élevé.
+**Problème.** `app/services/ticket_service.py` faisait ~4 300 lignes au départ. C'est le point
+unique de complexité du backend : toute évolution touche le même fichier, la revue est difficile
+et le risque de régression élevé.
 
 **Règle absolue.** `app/services/ticket_service.py` n'est JAMAIS supprimé. Il devient une façade
 qui réexporte les noms publics des modules (`from app.services.tickets.X import Y`). Les routers,
 le scheduler et les tests continuent d'importer `app.services.ticket_service`. Un module extrait
 ne se branche qu'après vérification : tests verts, imports publics identiques.
 
-**Déjà livré (lot 1, 21/12/2026).**
-- `app/services/tickets/time_rules.py` : `BURUNDI_TZ`, `WEEKDAYS`, `as_utc`, `iso_utc`,
-  `to_epoch_ms`, `is_within_window`, `is_branch_open_now`.
-- `ticket_service.py` les réexporte (`BURUNDI_TZ`, `as_utc`, `_iso`, `to_epoch_ms`,
-  `is_within_window`, `is_branch_open_now`) : aucun import appelant modifié.
-- Vérification : `pytest tests/test_branch_hours.py tests/test_mobile_ux_contract.py` →
-  16 passés, 5 ignorés.
+**Déjà livré.**
+- Lot 1 — `app/services/tickets/time_rules.py` : `BURUNDI_TZ`, `WEEKDAYS`, `as_utc`, `iso_utc`,
+  `to_epoch_ms`, `is_within_window`, `is_branch_open_now`. Réexportés par `ticket_service.py`.
+  Vérifié : `pytest tests/test_branch_hours.py tests/test_mobile_ux_contract.py` → 16 passés,
+  5 ignorés ; `pytest tests/test_ticket_service.py tests/test_queue_listing.py
+  tests/test_queue_engine_features.py tests/test_phase0_corrections.py
+  tests/test_phase7_absence_recovery.py` → 74 passés, 40 ignorés.
+- Lot 2 — `app/services/tickets/presentation.py` : `presentation_deadline`, `queue_entry`,
+  `to_response`. Les méthodes statiques de `TicketService` délèguent. Vérifié : suite complète
+  `pytest -q` → 989 passés, 43 ignorés.
+- Lot 3 — `app/services/tickets/statuses.py` (`ACTIVE_STATUSES`) et
+  `app/services/tickets/lookups.py` (`TicketLookupsMixin` : `_get_agency_for_creation`,
+  `_get_agency`, `_get_service`, `_get_service_row`, `_get_ticket_by_id`,
+  `_get_ticket_for_owner`, `_get_ticket_for_staff`, `_find_ticket`, `_find_by_client_action`,
+  `_get_active_ticket`). `TicketService` hérite du mixin. Vérifié : suite complète `pytest -q` →
+  989 passés, 43 ignorés.
+- Lot 4 — `app/services/tickets/access.py` (`ANY_COUNTER_ROLES` et `TicketAccessMixin` :
+  `_get_callable_counter`, `_verify_agent_assignment`, `_assert_counter_free`,
+  `_assert_staff_can_handle`, `_assert_staff_in_branch`). `TicketService` hérite du mixin.
+  Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
+
+Taille de `ticket_service.py` après le lot 4 : ~3 830 lignes (4 318 au départ).
 
 **Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
-1. `presentation.py` : `presentation_deadline`, `_queue_entry`, `_to_response` (fonctions pures).
-2. `lookups.py` : `_get_agency`, `_get_service`, `_get_ticket_by_id`, `_get_ticket_for_owner`,
-   `_get_ticket_for_staff`, `_find_ticket`, `_find_by_client_action`, `_get_active_ticket`.
-3. `access.py` : `_assert_staff_can_handle`, `_assert_staff_in_branch`, `_assert_counter_free`,
-   `_verify_agent_assignment`, `_get_callable_counter`.
-4. `responses.py` : `_build_response`, `_fill_eta_metadata`, `_fill_context_names`,
+1. `responses.py` : `_build_response`, `_fill_eta_metadata`, `_fill_context_names`,
    `_fill_context_names_bulk`, `_fill_client_identity`.
-5. `reading.py` : `get_ticket`, `get_active_ticket`, `get_history`, `get_ws_snapshot`, `list_queue`,
+2. `reading.py` : `get_ticket`, `get_active_ticket`, `get_history`, `get_ws_snapshot`, `list_queue`,
    `list_held_tickets`.
-6. `creation.py` : `create_ticket`, `_create_ticket`, `_create_qape_ticket`,
+3. `creation.py` : `create_ticket`, `_create_ticket`, `_create_qape_ticket`,
    `_replay_qape_committed`, `issue_paper_ticket`, `claim_paper_ticket`, `_enforce_daily_limit`.
-7. `calling.py` : `call_next`, `_pop_and_call`, `recall`, `start_serving`, `complete_ticket`,
+4. `calling.py` : `call_next`, `_pop_and_call`, `recall`, `start_serving`, `complete_ticket`,
    `mark_absent`, `mark_incomplete`, `auto_mark_absent`, `send_absent_warning`, `_grace_deadline`.
-8. `lifecycle.py` : `cancel_ticket`, `return_to_queue`, `requeue_after_counter_close`,
+5. `lifecycle.py` : `cancel_ticket`, `return_to_queue`, `requeue_after_counter_close`,
    `requeue_ticket`, `close_ticket`, `transfer_ticket`, `decide_priority`, `_transition`,
    `_leave_queue`, `_release_counter`.
-9. `maintenance.py` : `expire_stale_tickets`, `_expire_waiting_of_closed_branches`,
+6. `maintenance.py` : `expire_stale_tickets`, `_expire_waiting_of_closed_branches`,
    `rebuild_queue`, `rebuild_deadlines`, `repair_open_branches`, `alert_long_waits`,
    `alert_eta_milestones`, `_notify_expired`.
-10. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
-    `_avg_service_seconds`, `avg_service_seconds_batch`, `_count_waiting_in_db`.
+7. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
+   `_avg_service_seconds`, `avg_service_seconds_batch`, `_count_waiting_in_db`.
 
 **Méthode pour chaque lot.**
 - Copier le code tel quel dans le nouveau module (pas de réécriture, pas de renommage).
-- Faire appeler la façade, ou réexporter le nom. Une seule des deux formes par lot.
-- Vérifier : `python -c "import app.services.ticket_service"`, `pytest -q` sur les tests du
-  domaine touché, puis la suite complète.
+- Soit un mixin (les méthodes gardent `self.db`), soit une fonction pure réexportée.
+- Vérifier : `python -c "import app.main"`, `pytest -q` sur les tests du domaine touché, puis
+  **la suite complète** (`pytest -q`, ~10 min). Rien n'est validé sans un test vert.
 - Supprimer l'ancien code seulement quand les tests passent. Le fichier, lui, reste.
 
 **Critères d'acceptation.**

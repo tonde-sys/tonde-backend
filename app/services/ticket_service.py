@@ -89,6 +89,14 @@ from app.services.audit_service import AuditService
 from app.services.broadcast_service import current_broadcast
 from app.services.eta_service import EtaEstimator, ServiceQueueEstimate
 from app.services.outbox import OutboxService
+from app.services.tickets.access import ANY_COUNTER_ROLES, TicketAccessMixin
+from app.services.tickets.lookups import TicketLookupsMixin
+from app.services.tickets.statuses import ACTIVE_STATUSES
+from app.services.tickets.presentation import (
+    presentation_deadline as _presentation_deadline,
+    queue_entry,
+    to_response,
+)
 from app.services.tickets.time_rules import (
     BURUNDI_TZ,
     as_utc,
@@ -101,17 +109,6 @@ from app.websocket.events import EventType
 from app.websocket.publisher import counter_activity_event, publish_event, queue_snapshot_event
 
 logger = logging.getLogger(__name__)
-
-# Statuts considérés comme "actifs" — bloquent la création d'un nouveau ticket.
-# Règle MVP DÉCISION 1 : 1 seul ticket actif par utilisateur sur TOUTE la plateforme.
-ACTIVE_STATUSES: list[TicketStatus] = [
-    TicketStatus.WAITING,
-    TicketStatus.CALLED,
-    TicketStatus.SERVING,
-    TicketStatus.ABSENT,
-    TicketStatus.TRANSFERRED,
-    TicketStatus.INCOMPLETE,
-]
 
 # Mapping status → QueueLogAction pour l'audit trail
 # Paliers de rappel « il vous reste ... ». Ordre croissant volontaire : un ticket
@@ -141,17 +138,9 @@ STATUS_TO_LOG_ACTION: dict[TicketStatus, QueueLogAction] = {
 # mais resté dans la file Redis). Évite une boucle infinie sur une file corrompue.
 MAX_STALE_QUEUE_ENTRIES = 25
 
-# Rôles autorisés à appeler depuis n'importe quel guichet de leur organisation.
-# Un AGENT, lui, ne peut appeler que depuis le guichet qui lui est affecté.
-ANY_COUNTER_ROLES: set[UserRole] = {
-    UserRole.SUPERVISOR,
-    UserRole.ADMIN_AGENCY,
-    UserRole.ADMIN_ORG,
-    UserRole.SUPER_ADMIN,
-}
 
 
-class TicketService:
+class TicketService(TicketAccessMixin, TicketLookupsMixin):
     def __init__(self, db: AsyncSession):
         self.db = db
 
@@ -1221,30 +1210,8 @@ class TicketService:
 
     @staticmethod
     def _queue_entry(ticket: Ticket, *, position: int, now: datetime) -> QueueEntry:
-        """Sérialise un ticket pour la liste de file (aucun objet ORM en sortie)."""
-        # L'ancienneté se mesure depuis l'entrée dans l'état courant, pas depuis
-        # la création : un ticket rappelé après une absence ne doit pas afficher
-        # 40 minutes d'attente alors qu'il vient de revenir en file.
-        if ticket.status == TicketStatus.SERVING:
-            since = ticket.served_at or ticket.called_at or ticket.created_at
-        elif ticket.status == TicketStatus.CALLED:
-            since = ticket.called_at or ticket.created_at
-        else:
-            since = ticket.created_at
-        minutes = max(0, int((now - as_utc(since)).total_seconds() // 60))
-        return QueueEntry(
-            ticket_id=ticket.id,
-            number=ticket.number,
-            status=ticket.status.value,
-            priority=ticket.priority.value,
-            requested_priority=(
-                ticket.requested_priority.value if ticket.requested_priority else None
-            ),
-            position=position,
-            waiting_since_minutes=minutes,
-            created_at=ticket.created_at,
-            counter_name=ticket.counter_name,
-        )
+        """Délègue à `app.services.tickets.presentation` (découpage B-04)."""
+        return queue_entry(ticket, position=position, now=now)
 
     # ══ Actions du client ══════════════════════════════════════════════════════
 
@@ -3566,63 +3533,13 @@ class TicketService:
 
     @staticmethod
     def _to_response(ticket: Ticket, *, position: int, total: int, eta: int | None) -> TicketResponse:
-        """Sérialise un Ticket ORM en TicketResponse (jamais d'objet ORM brut en sortie)."""
-        return TicketResponse(
-            id=ticket.id,
-            number=ticket.number,
-            status=ticket.status.value,
-            priority=ticket.priority.value,
-            requested_priority=ticket.requested_priority.value if ticket.requested_priority else None,
-            agency_id=ticket.agency_id,
-            service_id=ticket.service_id,
-            qr_token=ticket.qr_token,
-            position=position,
-            total_in_queue=total,
-            estimated_wait_minutes=eta,
-            created_at=ticket.created_at,
-            counter_name=ticket.counter_name,
-            called_at=ticket.called_at,
-            served_at=ticket.served_at,
-            done_at=ticket.done_at,
-            grace_expires_at=ticket.grace_expires_at,
-            recovery_expires_at=ticket.recovery_expires_at,
-            missed_count=ticket.missed_count or 0,
-            recovery_allowed=(
-                (ticket.missed_count or 0) < settings.MAX_MISSED_COUNT
-                if ticket.status == TicketStatus.ABSENT else None
-            ),
-            missed_limit=settings.MAX_MISSED_COUNT,
-            source=ticket.source or TicketSource.APP.value,
-            queue_sequence=ticket.queue_sequence,
-            present_before=TicketService.presentation_deadline(ticket),
-        )
+        """Délègue à `app.services.tickets.presentation` (découpage B-04)."""
+        return to_response(ticket, position=position, total=total, eta=eta)
 
     @staticmethod
     def presentation_deadline(ticket: Ticket) -> datetime | None:
-        """
-        Heure limite de présentation au guichet d'un ticket APPELÉ.
-
-        Le compte à rebours repart à chaque annonce : à l'appel (`called_at`)
-        puis à chaque relance. La dernière annonce se lit dans
-        `grace_expires_at`, que l'appel ET la relance posent à
-        `annonce + GRACE_PERIOD_SECONDS` — c'est donc la même ancre que
-        `_schedule_absent_deadlines`, sans dépendre de Redis.
-
-        Exposée pour que le mobile affiche le compte à rebours même après un
-        redémarrage (le message `your_turn`, lui, n'est pas rejoué). None hors
-        de l'état CALLED : il n'y a alors aucune échéance à tenir.
-        """
-        if ticket.status != TicketStatus.CALLED:
-            return None
-        if ticket.grace_expires_at is not None:
-            anchor = as_utc(ticket.grace_expires_at) - timedelta(
-                seconds=settings.GRACE_PERIOD_SECONDS
-            )
-        elif ticket.called_at is not None:
-            anchor = as_utc(ticket.called_at)
-        else:
-            return None
-        return anchor + timedelta(seconds=settings.ABSENT_TIMEOUT_SECONDS)
+        """Délègue à `app.services.tickets.presentation` (découpage B-04)."""
+        return _presentation_deadline(ticket)
 
     async def _current_called_number(self, service_id: str, org_id: str | None = None) -> str | None:
         """Dernier numéro appelé dans un service (affiché dans la salle d'attente)."""
@@ -3675,14 +3592,6 @@ class TicketService:
         numbers: dict[str, str | None] = {service_id: None for service_id in service_ids}
         numbers.update({service_id: number for service_id, number in rows})
         return numbers
-
-    async def _get_service_row(self, service_id: str, org_id: str | None = None) -> Service | None:
-        """Récupère un service dans son tenant lorsque celui-ci est connu."""
-        query = select(Service).where(Service.id == service_id)
-        if org_id:
-            query = query.where(Service.org_id == org_id)
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
 
     async def _fill_context_names(
         self, response: TicketResponse, service_id: str, org_id: str | None = None
@@ -3825,207 +3734,6 @@ class TicketService:
                 },
             )
 
-    async def _get_agency_for_creation(
-        self, agency_id: str, user_org_id: str | None
-    ) -> Branch:
-        """
-        Récupère une branch pour la création de ticket.
-
-        Si user_org_id est fourni, vérifie l'appartenance à cette organisation.
-        Si user_org_id est None (client OTP sans affiliation), cherche la branch globalement.
-        """
-        query = select(Branch).where(Branch.id == agency_id)
-        if user_org_id:
-            query = query.where(Branch.org_id == user_org_id)
-
-        result = await self.db.execute(query)
-        branch = result.scalar_one_or_none()
-        if not branch:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "BRANCH_NOT_FOUND", "message": "Branch introuvable"},
-            )
-        return branch
-
-    async def _get_agency(self, agency_id: str, org_id: str) -> Branch:
-        """Récupère une branch en vérifiant son appartenance à l'organisation."""
-        result = await self.db.execute(
-            select(Branch).where(
-                Branch.id == agency_id,
-                Branch.org_id == org_id,
-            )
-        )
-        branch = result.scalar_one_or_none()
-        if not branch:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "BRANCH_NOT_FOUND", "message": "Branch introuvable"},
-            )
-        return branch
-
-    async def _get_service(
-        self, service_id: str, agency_id: str, org_id: str | None
-    ) -> Service:
-        """Récupère un service en vérifiant son appartenance à la branch et l'org."""
-        query = select(Service).where(
-            Service.id == service_id,
-            Service.branch_id == agency_id,
-        )
-        if org_id:
-            query = query.where(Service.org_id == org_id)
-
-        result = await self.db.execute(query)
-        service = result.scalar_one_or_none()
-        if not service:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "SERVICE_NOT_FOUND", "message": "Service introuvable"},
-            )
-        return service
-
-    async def _get_ticket_by_id(self, ticket_id: str, org_id: str) -> Ticket:
-        """Récupère un ticket en vérifiant son org_id (isolation multi-tenant)."""
-        result = await self.db.execute(
-            select(Ticket).where(
-                Ticket.id == ticket_id,
-                Ticket.org_id == org_id,
-            )
-        )
-        ticket = result.scalar_one_or_none()
-        if not ticket:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "TICKET_NOT_FOUND", "message": "Ticket introuvable"},
-            )
-        return ticket
-
-    async def _get_ticket_for_owner(self, ticket_id: str, user_id: str) -> Ticket:
-        """
-        Récupère un ticket par son ID ET son propriétaire (client sans organisation).
-
-        Les clients OTP ont User.org_id = NULL : on ne peut pas filtrer par org_id
-        de l'utilisateur. L'isolation vient du filtre user_id — un client ne peut
-        jamais atteindre le ticket d'un autre. Retourne 404 (jamais 403) pour ne
-        pas révéler l'existence d'un ticket appartenant à quelqu'un d'autre.
-
-        Raises:
-            HTTPException 404: Ticket introuvable ou appartenant à un autre user
-        """
-        result = await self.db.execute(
-            select(Ticket).where(
-                Ticket.id == ticket_id,
-                Ticket.user_id == user_id,
-            )
-        )
-        ticket = result.scalar_one_or_none()
-        if not ticket:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "TICKET_NOT_FOUND", "message": "Ticket introuvable"},
-            )
-        return ticket
-
-    async def _get_ticket_for_staff(self, ticket_id: str, actor: User) -> Ticket:
-        """
-        Récupère un ticket pour un membre du staff, dans le périmètre de son organisation.
-
-        SUPER_ADMIN (équipe Tonde) peut atteindre le ticket de n'importe quelle organisation.
-        Les autres sont limités à la leur : un ticket d'une autre org est « introuvable ».
-
-        Raises:
-            HTTPException 404: Ticket introuvable dans le périmètre de l'acteur
-        """
-        if actor.role == UserRole.SUPER_ADMIN:
-            result = await self.db.execute(select(Ticket).where(Ticket.id == ticket_id))
-            ticket = result.scalar_one_or_none()
-            if not ticket:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail={"code": "TICKET_NOT_FOUND", "message": "Ticket introuvable"},
-                )
-            return ticket
-        return await self._get_ticket_by_id(ticket_id, actor.org_id or "")
-
-    async def _find_ticket(self, ticket_id: str, org_id: str) -> Ticket | None:
-        """Récupère un ticket par ID dans l'org, ou None s'il n'existe pas (sans lever d'erreur)."""
-        result = await self.db.execute(
-            select(Ticket).where(Ticket.id == ticket_id, Ticket.org_id == org_id)
-        )
-        return result.scalar_one_or_none()
-
-    async def _find_by_client_action(self, user_id: str, client_action_id: str) -> Ticket | None:
-        """Retrouve le ticket déjà créé pour (user, client_action_id), s'il existe."""
-        result = await self.db.execute(
-            select(Ticket).where(
-                Ticket.user_id == user_id,
-                Ticket.client_action_id == client_action_id,
-            )
-        )
-        return result.scalar_one_or_none()
-
-    async def _assert_staff_can_handle(self, actor: User, ticket: Ticket) -> None:
-        """
-        Vérifie qu'un membre du staff peut agir sur un ticket appelé / en service.
-
-        - SUPER_ADMIN, ADMIN_ORG : tout ticket de leur périmètre.
-        - SUPERVISOR, ADMIN_AGENCY : tickets de leurs branches.
-        - AGENT : uniquement les tickets de SON guichet (ticket.counter_id affecté).
-
-        Raises:
-            HTTPException 403: Ticket d'un autre guichet / d'une autre branch
-        """
-        if actor.role in ORG_WIDE_ROLES:
-            return
-        if actor.role == UserRole.AGENT:
-            result = await self.db.execute(
-                select(Employee.counter_id).where(
-                    Employee.user_id == actor.id,
-                    Employee.org_id == ticket.org_id,
-                    Employee.status == EmployeeStatus.ACTIVE,
-                    Employee.counter_id.isnot(None),
-                )
-            )
-            assigned = {c for (c,) in result.all()}
-            if ticket.counter_id is None or ticket.counter_id not in assigned:
-                raise forbidden("Ce ticket n'est pas à votre guichet", code="TICKET_NOT_YOURS")
-            return
-        await self._assert_staff_in_branch(actor, ticket)
-
-    async def _assert_staff_in_branch(self, actor: User, ticket: Ticket) -> None:
-        """
-        Vérifie que le ticket appartient à une branch où le staff est affecté.
-
-        ADMIN_ORG / SUPER_ADMIN : toutes les branches de leur périmètre.
-
-        Raises:
-            HTTPException 403: Ticket d'une autre branch
-        """
-        if actor.role in ORG_WIDE_ROLES:
-            return
-        if ticket.agency_id not in await get_staff_branch_ids(self.db, actor):
-            raise forbidden("Ce ticket appartient à une autre agence", code="BRANCH_FORBIDDEN")
-
-    async def _get_active_ticket(self, user_id: str) -> Ticket | None:
-        """
-        Vérifie si l'utilisateur possède un ticket actif sur toute la plateforme.
-
-        Règle DÉCISION 1 : vérification globale, sans filtre sur agency_id.
-        Les statuts bloquants sont définis par ACTIVE_STATUSES.
-
-        Args:
-            user_id: ID de l'utilisateur à vérifier.
-
-        Returns:
-            Le ticket actif trouvé, ou None si l'utilisateur est libre.
-        """
-        result = await self.db.execute(
-            select(Ticket).where(
-                Ticket.user_id == user_id,
-                Ticket.status.in_(ACTIVE_STATUSES),
-            )
-        )
-        return result.scalars().first()
-
     async def _next_queue_sequence(self) -> int:
         """
         Numéro d'ordre de file monotone et GLOBAL (migration 013).
@@ -4101,125 +3809,6 @@ class TicketService:
                 f"repli sur la base : {exc}"
             )
             return await load_seed() + 1
-
-    async def _get_callable_counter(
-        self, counter_id: str, agency_id: str, org_id: str, *, for_update: bool = False
-    ) -> Counter:
-        """
-        Récupère un guichet depuis lequel on peut appeler un ticket.
-
-        Le guichet doit appartenir à l'organisation ET à la branch demandée,
-        être actif et ouvert.
-
-        Args:
-            counter_id: Guichet visé
-            agency_id: Branch attendue
-            org_id: Organisation attendue
-            for_update: Pose un verrou de ligne (SELECT … FOR UPDATE) pour sérialiser
-                        deux appels simultanés depuis le même guichet. Sans effet
-                        sur SQLite (tests), qui ne connaît pas cette clause.
-
-        Raises:
-            HTTPException 404: Guichet introuvable dans cette org/branch
-            HTTPException 400: Guichet fermé
-        """
-        query = select(Counter).where(
-            Counter.id == counter_id,
-            Counter.org_id == org_id,
-            Counter.agency_id == agency_id,
-            Counter.is_active == True,  # noqa: E712
-        )
-        if for_update:
-            query = query.with_for_update()
-        result = await self.db.execute(query)
-        counter = result.scalar_one_or_none()
-        if not counter:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "COUNTER_NOT_FOUND", "message": "Guichet introuvable dans cette agence"},
-            )
-        if not counter.is_open:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "COUNTER_CLOSED", "message": "Ce guichet est fermé. Ouvrez-le avant d'appeler un ticket"},
-            )
-        if counter.is_paused:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "COUNTER_PAUSED", "message": "Ce guichet est en pause"},
-            )
-        return counter
-
-    async def _verify_agent_assignment(self, actor: User, counter: Counter) -> None:
-        """
-        Vérifie que l'appelant a le droit d'utiliser ce guichet.
-
-        Superviseurs et au-dessus : n'importe quel guichet de leur organisation.
-        AGENT : uniquement le guichet qui lui est affecté (Employee actif).
-
-        Raises:
-            HTTPException 403: Agent non affecté à ce guichet
-        """
-        if actor.role in ANY_COUNTER_ROLES:
-            return
-
-        result = await self.db.execute(
-            select(Employee.id).where(
-                Employee.user_id == actor.id,
-                Employee.org_id == counter.org_id,
-                Employee.counter_id == counter.id,
-                Employee.status == EmployeeStatus.ACTIVE,
-            )
-        )
-        if result.scalar_one_or_none() is None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "code": "COUNTER_NOT_ASSIGNED",
-                    "message": "Vous n'êtes pas affecté à ce guichet",
-                },
-            )
-
-    async def _assert_counter_free(self, counter: Counter) -> None:
-        """
-        Refuse un nouvel appel tant que le guichet traite encore un client.
-
-        `Counter.current_ticket_id` est la seule trace du client en cours au guichet.
-        S'il pointe sur un ticket CALLED ou SERVING, appeler le suivant laisserait ce
-        client sans guichet : il resterait CALLED et serait déclaré ABSENT par le
-        scheduler au bout de ABSENT_TIMEOUT_SECONDS, alors qu'il est présent.
-
-        Un `current_ticket_id` périmé (ticket terminé, annulé, transféré) ne bloque
-        pas : le statut réel est relu en base, jamais supposé.
-
-        Raises:
-            HTTPException 409: Le guichet traite déjà un ticket
-        """
-        if not counter.current_ticket_id:
-            return
-
-        row = (await self.db.execute(
-            select(Ticket.number, Ticket.status).where(Ticket.id == counter.current_ticket_id)
-        )).first()
-        if row is None:
-            return
-
-        number, ticket_status = row
-        if ticket_status not in (TicketStatus.CALLED, TicketStatus.SERVING):
-            return
-
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "COUNTER_BUSY",
-                "message": (
-                    f"Le guichet traite déjà {number}. Terminez ce ticket, "
-                    "marquez-le absent ou transférez-le avant d'appeler le suivant."
-                ),
-                "ticket_number": number,
-                "ticket_status": ticket_status.value,
-            },
-        )
 
     async def _release_counter(self, ticket: Ticket) -> None:
         """
