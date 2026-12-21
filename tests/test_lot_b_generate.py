@@ -142,6 +142,30 @@ async def test_generate_fait_un_seul_commit(db_session, db_engine):
     assert len(commits) == 1
 
 
+@pytest.mark.asyncio
+async def test_compatibilite_mobile_sans_duree_donne_un_creneau(db_session):
+    """Le mobile envoie 09:00→09:30 sans duration : il doit recevoir 1 créneau."""
+    org, branch, service = await _ctx(db_session)
+    data = SlotGenerateRequest(
+        date=date.today() + timedelta(days=6),
+        start_time="09:00", end_time="09:30", capacity=1,
+    )
+    slots = await SlotService(db_session).generate_slots(org.id, branch.id, service.id, data)
+    assert [(s.start_time, s.end_time) for s in slots] == [("09:00", "09:30")]
+
+
+@pytest.mark.asyncio
+async def test_generate_refuse_trop_de_creneaux(db_session):
+    """Un pas de 1 min sur 12 h dépasse la limite de sécurité (500)."""
+    org, branch, service = await _ctx(db_session)
+    with pytest.raises(HTTPException) as caught:
+        await SlotService(db_session).generate_slots(
+            org.id, branch.id, service.id,
+            _request(date.today() + timedelta(days=7), "08:00", "20:00", duration=1),
+        )
+    assert caught.value.detail["code"] == "TOO_MANY_SLOTS"
+
+
 def test_route_generate_nest_plus_depreciee():
     from app.main import app
 
