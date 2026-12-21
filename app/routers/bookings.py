@@ -144,5 +144,5 @@ async def remind_booking(
     current_user: User = Depends(get_current_supervisor),
 ) -> dict:
     await assert_branch_access(db, current_user, org_id, branch_id)
-    booking = await BookingService(db).get_booking(org_id, booking_id)
+    booking = await BookingService(db).get_booking(org_id, booking_id, staff_bypass=True)
     return {"success": True, "data": {"id": booking.id}, "message": "Rappel envoyé"}

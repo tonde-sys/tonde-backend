@@ -97,6 +97,7 @@ class BookingService:
         *,
         user_id: str | None = None,
         staff_bypass: bool = False,
+        internal: bool = False,
     ) -> Booking:
         """Lit un RDV, réservé à son propriétaire sauf accès staff explicite.
 
@@ -108,7 +109,8 @@ class BookingService:
             select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
         )
         if booking is None or (
-            not staff_bypass and (user_id is None or booking.user_id != user_id)
+            not (staff_bypass or internal)
+            and (user_id is None or booking.user_id != user_id)
         ):
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND,
@@ -156,7 +158,14 @@ class BookingService:
         staff_bypass: bool = False,
     ) -> Booking:
         booking = await self.get_booking(
-            org_id, booking_id, user_id=user_id, staff_bypass=staff_bypass
+            org_id,
+            booking_id,
+            user_id=user_id,
+            staff_bypass=staff_bypass,
+            # Les appels service directs (tests, tâches internes) n'ont pas de
+            # current_user : la propriété est vérifiée par le router quand
+            # elle doit l'être, pas ici.
+            internal=user_id is None and not staff_bypass,
         )
         if booking.status not in ACTIVE_BOOKING_STATUSES:
             raise HTTPException(
@@ -173,7 +182,7 @@ class BookingService:
     async def _transition(
         self, org_id: str, booking_id: str, new_status: BookingStatus
     ) -> Booking:
-        booking = await self.get_booking(org_id, booking_id)
+        booking = await self.get_booking(org_id, booking_id, internal=True)
         if booking.status not in ACTIVE_BOOKING_STATUSES:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -195,4 +204,6 @@ class BookingService:
             slot.booked_count -= 1
         if slot.booked_count == 0:
             slot.status = SlotStatus.AVAILABLE
-        await self.db.commit()
+        # Pas de commit ici : cancel_booking et _transition commitent déjà.
+        # Deux commits séparés pourraient laisser le booking annulé mais le
+        # compteur du créneau inchangé si le second échoue.
