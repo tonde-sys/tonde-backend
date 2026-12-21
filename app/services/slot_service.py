@@ -15,6 +15,47 @@ from app.models.slot import Slot, SlotStatus
 from app.models.slot import Booking, BookingStatus
 from app.schemas.slot import SlotGenerateRequest, SlotUpdateRequest
 
+# Garde-fou : une requête ne peut pas créer des milliers de créneaux et
+# verrouiller la table (500 ≈ 8 h à 1 minute, largement au-delà du besoin).
+MAX_SLOTS_PER_REQUEST = 500
+
+
+def _minutes(hhmm: str) -> int:
+    """Convertit 'HH:MM' en minutes depuis minuit (format borné par Pydantic)."""
+    hours, minutes = hhmm.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _hour_label(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _grid(data: SlotGenerateRequest) -> list[tuple[str, str]]:
+    """Découpe la plage en créneaux consécutifs de `duration_minutes`.
+
+    On refuse une durée qui ne divise pas exactement la plage : tronquer
+    créerait une grille silencieusement incomplète (le client croirait que
+    09:00→10:00 avec 40 min couvre toute l'heure).
+    """
+    start, end = _minutes(data.start_time), _minutes(data.end_time)
+    span = end - start
+    if span <= 0 or span % data.duration_minutes != 0:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "INVALID_SLOT_RANGE", "message": "Plage horaire ou durée invalide"},
+        )
+    count = span // data.duration_minutes
+    if count > MAX_SLOTS_PER_REQUEST:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "TOO_MANY_SLOTS", "message": "Trop de créneaux demandés"},
+        )
+    return [
+        (_hour_label(start + i * data.duration_minutes),
+         _hour_label(start + (i + 1) * data.duration_minutes))
+        for i in range(count)
+    ]
+
 
 class SlotService:
 
@@ -68,15 +109,47 @@ class SlotService:
     async def generate_slots(
         self, org_id: str, branch_id: str, service_id: str, data: SlotGenerateRequest
     ) -> list[Slot]:
-        """Crée UN créneau et le renvoie dans une liste.
+        """Crée la grille de créneaux pour une date, de façon idempotente.
 
-        Le request ne contient ni intervalle ni date de fin : cette route est
-        un alias déprécié de create_slot, conservé pour le mobile qui parcourt
-        `data` comme une collection. Une vraie génération de grille sera un
-        lot séparé avec un nouveau schéma.
+        Tout est validé avant la première écriture, puis les créneaux manquants
+        sont ajoutés dans UNE transaction : une panne ne laisse pas une grille
+        à moitié générée.
         """
-        slot = await self.create_slot(org_id, branch_id, service_id, data)
-        return [slot]
+        pairs = _grid(data)  # lève INVALID_SLOT_RANGE avant toute écriture
+
+        existing = (await self.db.scalars(
+            select(Slot).where(
+                Slot.org_id == org_id,
+                Slot.branch_id == branch_id,
+                Slot.service_id == service_id,
+                Slot.date == data.date,
+            )
+        )).all()
+        known = {(s.start_time, s.end_time): s for s in existing}
+
+        # On ne recrée pas un créneau déjà présent : relancer la même demande
+        # doit renvoyer les mêmes ID, pas des doublons.
+        for start, end in pairs:
+            if (start, end) in known:
+                continue
+            slot = Slot(
+                org_id=org_id,
+                branch_id=branch_id,
+                service_id=service_id,
+                date=data.date,
+                start_time=start,
+                end_time=end,
+                capacity=data.capacity,
+                booked_count=0,
+                status=SlotStatus.AVAILABLE,
+            )
+            self.db.add(slot)
+            known[(start, end)] = slot
+
+        await self.db.commit()
+        for slot in known.values():
+            await self.db.refresh(slot)
+        return [known[pair] for pair in pairs]
 
     async def update_slot(
         self, org_id: str, slot_id: str, data: SlotUpdateRequest

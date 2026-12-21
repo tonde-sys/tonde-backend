@@ -51,8 +51,7 @@ async def create_slot(
 @router.post(
     "/generate",
     status_code=status.HTTP_201_CREATED,
-    deprecated=True,
-    summary="Créer un créneau (alias déprécié de POST /slots)",
+    summary="Générer une grille de créneaux consécutifs pour une date",
 )
 async def generate_slot(
     org_id: str,

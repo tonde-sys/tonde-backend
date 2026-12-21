@@ -13,6 +13,9 @@ class SlotGenerateRequest(BaseModel):
     date: date
     start_time: str = Field(min_length=5, max_length=5)   # "09:00"
     end_time: str = Field(min_length=5, max_length=5)     # "09:30"
+    # Durée d'un créneau. 30 par défaut : le mobile envoie 09:00→09:30 sans
+    # ce champ et doit continuer à recevoir exactement un créneau.
+    duration_minutes: int = Field(default=30, ge=1, le=1440)
     capacity: int = Field(default=1, ge=1, le=100)
 
 
