@@ -17,6 +17,10 @@ Source : décision du chef sur la PR #21 (question 2) : remplacer l'alias `gener
 - **Idempotence applicative** par clé `(start_time, end_time)`, sans migration : pas de nouvelle contrainte DB. Limite documentée en question PR (concurrence).
 - **Un seul commit** pour toute la grille ; `deprecated=True` retiré et summary explicite.
 - Garde-fou `MAX_SLOTS_PER_REQUEST = 500` (≈ 8 h à 1 min).
+- **Décisions du chef sur les 3 questions** :
+  1. **Index unique + migration** (`030_slots_unique_grid`, `uq_slots_grid` sur `org_id, branch_id, service_id, date, start_time`) — la base refuse les doublons même en concurrence.
+  2. **Multi-jours / jours ouvrables → lot séparé** (pas dans cette PR).
+  3. **Dates passées refusées** (`PAST_DATE`, 400) avant toute écriture.
 
 ## Mapping RED → GREEN
 
@@ -24,6 +28,8 @@ Source : décision du chef sur la PR #21 (question 2) : remplacer l'alias `gener
 |-------|------|-----|-------|--------|
 | Reproducer | `tests/test_lot_b_generate.py` (7) | `ValidationError: duration_minutes` + route encore dépréciée | 7 passés | `1019062` → `22907c5` |
 | Compléments | +2 tests (compatibilité mobile, limite 500) | — | 9 passés | `c2f569b` |
+| Décisions chef | +2 tests (`PAST_DATE`, unicité DB) + migration 030 | `DID NOT RAISE` (date passée / doublon) | 11 passés | `14e1299` → `b69387f` |
+| Tête migration | `test_la_migration_025_suit_la_024_et_garde_une_seule_tete` | tête `029` attendue | vert | `ccff18f` |
 
 ## Garanties
 
@@ -38,24 +44,27 @@ Source : décision du chef sur la PR #21 (question 2) : remplacer l'alias `gener
 | 7 | Route non dépréciée dans OpenAPI | `test_route_generate_nest_plus_depreciee` | PASS |
 | 8 | Compatibilité mobile (sans durée → 1 créneau) | `test_compatibilite_mobile_sans_duree_donne_un_creneau` | PASS |
 | 9 | Limite 500 créneaux | `test_generate_refuse_trop_de_creneaux` | PASS |
+| 10 | Date passée refusée avant toute écriture | `test_generate_refuse_une_date_passee` | PASS |
+| 11 | Contrainte d'unicité DB sur `(org, branch, service, date, start_time)` | `test_contrainte_unicite_refuse_un_double_creneau` | PASS |
+| 12 | Tête de migration unique mise à jour (030) | `test_la_migration_025_suit_la_024_et_garde_une_seule_tete` | PASS |
 
 ## Commandes
 
 ```bash
-.venv/bin/python -m pytest tests/test_lot_b_generate.py -q   # RED puis 9 passed
-.venv/bin/python -m pytest -q --tb=short                      # 791 passed, 263 skipped, 0 failed (271 s)
+.venv/bin/python -m pytest tests/test_lot_b_generate.py -q   # RED puis 11 passed
+.venv/bin/python -m pytest -q --tb=short                      # 793 passed, 263 skipped, 0 failed (185 s)
+.venv/bin/python -m alembic heads                             # 030_slots_unique_grid (head) unique
 ```
 
-Base `bc9e7f2` : 784 passés. Branche : **791 passés** (+7 nets), zéro skip ajouté.
+Base `bc9e7f2` : 784 passés. Branche : **793 passés** (+9 nets), zéro skip ajouté.
 
 ## Fichiers
 
-- Modifiés : `app/schemas/slot.py`, `app/services/slot_service.py`, `app/routers/slots.py`.
-- Modifié : `tests/test_lot_b_generate.py`.
-- Aucune migration (pas de colonne ajoutée). Moteur de file intact. Aucune dépendance ajoutée.
+- Modifiés : `app/schemas/slot.py`, `app/services/slot_service.py`, `app/routers/slots.py`, `app/models/slot.py`.
+- Créé : `migrations/versions/030_slots_unique_grid.py` (réversible : `upgrade` crée `uq_slots_grid`, `downgrade` le supprime ; validée par le job PostgreSQL de la CI — SQLite ne supporte pas `ALTER TABLE ADD CONSTRAINT`).
+- Modifiés : `tests/test_lot_b_generate.py`, `tests/test_broadcast_paper_tickets.py` (tête de migration).
+- Moteur de file intact. Aucune dépendance ajoutée.
 
-## Questions pour la PR (règle 8)
+## Suivi (lot séparé)
 
-1. Concurrence : deux appels simultanés peuvent créer des doublons (idempotence applicative, pas de contrainte DB). Accepter ou ajouter une contrainte unique + migration ?
-2. Plages multi-jours / jours ouvrables : une seule date pour l'instant ; un lot séparé si besoin ?
-3. Refus des dates passées : à imposer ou laissé au métier ?
+- **Multi-jours / jours ouvrables** (`date_from`, `date_to`, `weekdays`) : lot séparé demandé par le chef, hors de cette PR.
