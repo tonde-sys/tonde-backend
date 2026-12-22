@@ -166,6 +166,39 @@ async def test_generate_refuse_trop_de_creneaux(db_session):
     assert caught.value.detail["code"] == "TOO_MANY_SLOTS"
 
 
+@pytest.mark.asyncio
+async def test_generate_refuse_une_date_passee(db_session):
+    """Question 3 tranchée : on ne génère pas de créneaux dans le passé."""
+    org, branch, service = await _ctx(db_session)
+    with pytest.raises(HTTPException) as caught:
+        await SlotService(db_session).generate_slots(
+            org.id, branch.id, service.id,
+            _request(date.today() - timedelta(days=1), "09:00", "10:00"),
+        )
+    assert caught.value.detail["code"] == "PAST_DATE"
+    rows = (await db_session.scalars(select(Slot).where(Slot.org_id == org.id))).all()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_contrainte_unicite_refuse_un_double_creneau(db_session):
+    """Question 1 tranchée : la base refuse deux créneaux identiques (concurrence)."""
+    from sqlalchemy.exc import IntegrityError
+
+    org, branch, service = await _ctx(db_session)
+    data = _request(date.today() + timedelta(days=8), "09:00", "09:30", duration=30)
+    await SlotService(db_session).generate_slots(org.id, branch.id, service.id, data)
+
+    db_session.add(Slot(
+        org_id=org.id, branch_id=branch.id, service_id=service.id,
+        date=data.date, start_time="09:00", end_time="09:30",
+        capacity=1, status=SlotStatus.AVAILABLE,
+    ))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
 def test_route_generate_nest_plus_depreciee():
     from app.main import app
 
