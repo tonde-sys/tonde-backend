@@ -37,6 +37,13 @@ def _grid(data: SlotGenerateRequest) -> list[tuple[str, str]]:
     créerait une grille silencieusement incomplète (le client croirait que
     09:00→10:00 avec 40 min couvre toute l'heure).
     """
+    # Question 3 tranchée par le chef : on ne génère jamais de créneaux dans
+    # le passé. Vérifié avant toute écriture pour ne rien persister partiellement.
+    if data.date < date.today():
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "PAST_DATE", "message": "Impossible de générer des créneaux dans le passé"},
+        )
     start, end = _minutes(data.start_time), _minutes(data.end_time)
     span = end - start
     if span <= 0 or span % data.duration_minutes != 0:

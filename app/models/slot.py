@@ -10,7 +10,7 @@ multi-tenant. Statuts en enum Python (SAEnum pour la colonne).
 import uuid
 from datetime import datetime, date, timezone
 
-from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index
+from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -42,6 +42,12 @@ class Slot(Base):
     __tablename__ = "slots"
     __table_args__ = (
         Index("ix_slots_org_branch_service_date", "org_id", "branch_id", "service_id", "date"),
+        # Deux générations concurrentes ne doivent pas créer le même créneau :
+        # l'idempotence applicative seule ne protège pas contre la concurrence.
+        UniqueConstraint(
+            "org_id", "branch_id", "service_id", "date", "start_time",
+            name="uq_slots_grid",
+        ),
     )
 
     id: Mapped[str] = mapped_column(
