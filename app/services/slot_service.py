@@ -4,13 +4,18 @@ Service Slots — Logique métier des créneaux (Lot B).
 Création, génération, modification, suppression, disponibilité.
 Pattern : Router → Service → Model. Isolation multi-tenant par org_id + branch_id.
 """
+import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
+
+logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.branch import Service
 from app.models.slot import Slot, SlotStatus
 from app.models.slot import Booking, BookingStatus
 from app.schemas.slot import (
@@ -213,6 +218,22 @@ class SlotService:
         """
         dates, pairs = _validate_range(data)  # tout est validé avant la 1re écriture
 
+        # `assert_branch_access` ne porte que sur org/branch : sans ce contrôle,
+        # un service_id libre permettrait de créer des créneaux rattachés au
+        # service d'une autre agence ou d'une autre organisation.
+        service = await self.db.scalar(
+            select(Service.id).where(
+                Service.id == service_id,
+                Service.org_id == org_id,
+                Service.branch_id == branch_id,
+            )
+        )
+        if service is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "SERVICE_NOT_FOUND", "message": "Service introuvable pour cette agence"},
+            )
+
         existing = (await self.db.scalars(
             select(Slot).where(
                 Slot.org_id == org_id, Slot.branch_id == branch_id,
@@ -236,11 +257,17 @@ class SlotService:
 
         try:
             await self.db.commit()
-        except Exception:
-            # Deux générations concurrentes sur la même plage peuvent heurter
-            # uq_slots_grid : on relit la grille existante au lieu de renvoyer
-            # un 500, ce qui rend l'opération idempotente même sous concurrence.
+        except IntegrityError as exc:
             await self.db.rollback()
+            # Seul un conflit concurrent sur uq_slots_grid est idempotent :
+            # toute autre panne DB (disque plein, timeout, FK…) doit remonter,
+            # jamais être maquillée en 201 avec une liste vide.
+            if "uq_slots_grid" not in str(exc.orig):
+                raise
+            logger.warning(
+                "Conflit concurrent sur uq_slots_grid (org=%s, branch=%s, service=%s) : relecture idempotente",
+                org_id, branch_id, service_id,
+            )
             existing = (await self.db.scalars(
                 select(Slot).where(
                     Slot.org_id == org_id, Slot.branch_id == branch_id,
@@ -248,6 +275,9 @@ class SlotService:
                 )
             )).all()
             return sorted(existing, key=lambda s: (s.date, s.start_time))
+        except Exception:
+            await self.db.rollback()
+            raise
 
         for slot in known.values():
             await self.db.refresh(slot)

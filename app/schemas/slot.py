@@ -6,12 +6,12 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_HHMM_RE = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
 
 
 def _validate_hhmm(value: str) -> str:
-    """Rejette '99:99' ou '9:0' avant tout calcul de minutes."""
-    if not _HHMM_RE.match(value):
+    """Rejette '99:99', '9:0' ou un '\n' final avant tout calcul de minutes."""
+    if not _HHMM_RE.fullmatch(value):
         raise ValueError("format HH:MM attendu (00:00 à 23:59)")
     return value
 
@@ -51,7 +51,7 @@ class SlotGridGenerateRequest(BaseModel):
     end_time: str = Field(min_length=5, max_length=5)
     duration_minutes: int = Field(default=30, ge=1, le=1440)
     capacity: int = Field(default=1, ge=1, le=100)
-    weekdays: list[StrictInt] | None = Field(default=None)  # 0=lundi … 6=dimanche
+    weekdays: list[StrictInt] | None = Field(default=None, max_length=7)  # 0=lundi … 6=dimanche
 
     @field_validator("start_time", "end_time")
     @classmethod
