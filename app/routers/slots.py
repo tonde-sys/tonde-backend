@@ -14,7 +14,7 @@ from app.core.access import assert_branch_access
 from app.core.database import get_db
 from app.core.deps import get_current_supervisor
 from app.models.user import User
-from app.schemas.slot import SlotGenerateRequest, SlotUpdateRequest
+from app.schemas.slot import SlotGenerateRequest, SlotGridGenerateRequest, SlotUpdateRequest
 from app.services.slot_service import SlotService
 
 router = APIRouter()
@@ -64,6 +64,38 @@ async def generate_slot(
     await assert_branch_access(db, current_user, org_id, branch_id)
     slots = await SlotService(db).generate_slots(org_id, branch_id, service_id, body)
     return {"success": True, "data": [{"id": s.id} for s in slots]}
+
+
+@router.post(
+    "/generate-range",
+    status_code=status.HTTP_201_CREATED,
+    summary="Générer une grille de créneaux sur une plage de dates / jours ouvrables",
+)
+async def generate_slot_range(
+    org_id: str,
+    branch_id: str,
+    service_id: str,
+    body: SlotGridGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_supervisor),
+) -> dict:
+    await assert_branch_access(db, current_user, org_id, branch_id)
+    slots = await SlotService(db).generate_slots_range(org_id, branch_id, service_id, body)
+    # `data` reste une liste (comme /generate pour le mobile), enrichie de
+    # façon additive : un client qui ne lit que `id` fonctionne tel quel.
+    return {
+        "success": True,
+        "data": [
+            {
+                "id": s.id,
+                "date": s.date,
+                "start_time": s.start_time,
+                "end_time": s.end_time,
+                "capacity": s.capacity,
+            }
+            for s in slots
+        ],
+    }
 
 
 @router.patch("/{slot_id}", summary="Modifier un créneau")
