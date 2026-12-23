@@ -31,6 +31,7 @@ from app.schemas.slot import BookingCreateRequest, CancelBookingRequest, Resched
 from app.services.booking_notifications import notify_booking_created_if_confirmed, notify_booking_user
 from app.services.booking_service import BookingService
 from app.services.rdv_serializers import branch_timezone_name, serialize_booking, serialize_bookings, slot_local_bounds
+from app.services.slot_alert_service import safe_notify_slot_alerts
 
 router = APIRouter()
 
@@ -157,6 +158,8 @@ async def _cancel(
         body=f"Votre rendez-vous du {booking.date.isoformat() if booking.date else ''} a bien été annulé.",
         event_type="booking_cancelled",
     )
+    # Prévient les abonnés à une libération — sauf l'annulateur lui-même.
+    await safe_notify_slot_alerts(db, [booking.slot_id], exclude_user_id=booking.user_id)
     return {"success": True, "data": await serialize_booking(db, booking), "message": "Réservation annulée"}
 
 
@@ -176,8 +179,10 @@ async def _staff_transition(
         await notify_booking_user(db, booking, title="Rendez-vous confirmé", body=f"Votre rendez-vous du {booking.date.isoformat()} est confirmé.", event_type="booking_confirmed")
     elif action == "mark-absent":
         booking = await svc._transition(org_id, booking_id, BookingStatus.ABSENT, branch_id=branch_id, actor_id=user.id, actor_role=actor_role)
+        await safe_notify_slot_alerts(db, [booking.slot_id], exclude_user_id=booking.user_id)
     elif action == "complete":
         booking = await svc._transition(org_id, booking_id, BookingStatus.COMPLETED, branch_id=branch_id, actor_id=user.id, actor_role=actor_role)
+        await safe_notify_slot_alerts(db, [booking.slot_id], exclude_user_id=booking.user_id)
     elif action == "remind":
         booking = await svc.remind_booking(org_id, booking_id, branch_id=branch_id, actor_id=user.id)
         await notify_booking_user(
@@ -475,6 +480,7 @@ async def _do_reschedule(
     body: RescheduleBookingRequest,
 ) -> dict:
     staff_bypass, scope_branch = await _reschedule_or_convert_scope(db, user, org_id, booking_id, branch_id)
+    old_slot_id = await db.scalar(select(Booking.slot_id).where(Booking.id == booking_id))
     booking = await BookingService(db).reschedule_booking(
         org_id,
         booking_id,
@@ -491,6 +497,8 @@ async def _do_reschedule(
         body=f"Votre rendez-vous a été déplacé au {booking.date.isoformat()} à {booking.reference_code or ''}.",
         event_type="booking_rescheduled",
     )
+    if old_slot_id and old_slot_id != booking.slot_id:
+        await safe_notify_slot_alerts(db, [old_slot_id], exclude_user_id=booking.user_id)
     return {"success": True, "data": await serialize_booking(db, booking), "message": "Rendez-vous reprogrammé"}
 
 

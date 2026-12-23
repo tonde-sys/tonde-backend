@@ -159,3 +159,44 @@ class Booking(Base):
 
     def __repr__(self) -> str:
         return f"<Booking {self.id} {self.status}>"
+
+
+class SlotAlert(Base):
+    """Abonnement « Me prévenir si un créneau se libère » (par visiteur).
+
+    `target_date` NULL signifie « n'importe quel jour ouvert à venir ». Une
+    alerte est consommée (désactivée via `active=False` + `notified_at`) dès
+    la première libération notifiée : pas de spam. Un nouvel appel à l'abonnement
+    réactive la ligne existante de façon idempotente.
+    """
+    __tablename__ = "slot_alerts"
+    __table_args__ = (
+        Index("ix_slot_alerts_lookup", "org_id", "service_id", "active"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    branch_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("branches.id", ondelete="CASCADE")
+    )
+    service_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("services.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
