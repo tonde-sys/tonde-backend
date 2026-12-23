@@ -32,6 +32,20 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def linked_response_dict(ticket) -> dict:
+    """Sérialise un Ticket ORM minimaliste pour une réponse idempotente."""
+    status_value = ticket.status.value if hasattr(ticket.status, "value") else str(ticket.status)
+    priority_value = ticket.priority.value if hasattr(ticket.priority, "value") else str(ticket.priority)
+    return {
+        "id": ticket.id,
+        "number": ticket.number,
+        "status": status_value,
+        "priority": priority_value,
+        "agency_id": ticket.agency_id,
+        "service_id": ticket.service_id,
+    }
+
+
 class BookingService:
 
     def __init__(self, db: AsyncSession) -> None:
@@ -132,6 +146,18 @@ class BookingService:
         if not customer_name:
             customer_name = "Visiteur"
 
+        # Tâche 5 : un RDV `staff_created` sans compte lié doit porter une
+        # identité de contact minimale contrôlée (nom + téléphone OU e-mail).
+        if origin_value == "staff_created" and user_id is None:
+            if not data.effective_customer_name() or not (data.customer_phone or data.customer_email):
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    {
+                        "code": "STAFF_BOOKING_CONTACT_REQUIRED",
+                        "message": "Nom et au moins un contact (téléphone ou e-mail) requis pour un RDV créé par le personnel",
+                    },
+                )
+
         update_conditions = [
             Slot.id == slot_id,
             Slot.org_id == org_id,
@@ -152,6 +178,26 @@ class BookingService:
                 status.HTTP_409_CONFLICT,
                 {"code": "SLOT_FULL", "message": "Créneau complet ou indisponible"},
             )
+
+        # Guide §4.5 : un visiteur identifié ne peut pas cumuler deux RDV actifs
+        # sur le MÊME service. Vérifié APRES l'UPDATE conditionnel de capacité
+        # pour qu'un créneau saturé réponde toujours `SLOT_FULL`, puis rollback
+        # complet de l'incrément si la règle §4.5 s'oppose.
+        if user_id is not None:
+            duplicate = await self.db.scalar(
+                select(Booking.id).where(
+                    Booking.org_id == org_id,
+                    Booking.service_id == resolved_service_id,
+                    Booking.user_id == user_id,
+                    Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+                )
+            )
+            if duplicate is not None:
+                await self.db.rollback()
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    {"code": "BOOKING_ALREADY_ACTIVE", "message": "Vous avez déjà un rendez-vous actif pour ce service"},
+                )
 
         booking = Booking(
             id=str(uuid.uuid4()),
@@ -259,6 +305,7 @@ class BookingService:
         *,
         start_date: str | None = None,
         end_date: str | None = None,
+        origin_filter: str | None = None,
     ) -> list[Booking]:
         conditions = [Booking.org_id == org_id]
         if branch_id:
@@ -284,6 +331,8 @@ class BookingService:
                 pass
         if service_id:
             conditions.append(Booking.service_id == service_id)
+        if origin_filter and origin_filter != "all":
+            conditions.append(Booking.origin == origin_filter)
         rows = await self.db.scalars(
             select(Booking).where(*conditions).order_by(Booking.date.desc(), Booking.created_at.desc())
         )
@@ -426,6 +475,216 @@ class BookingService:
             )
             .values(status=SlotStatus.AVAILABLE, updated_at=now)
         )
+
+    async def reschedule_booking(
+        self,
+        org_id: str,
+        booking_id: str,
+        new_slot_id: str,
+        *,
+        user_id: str | None = None,
+        staff_bypass: bool = False,
+        branch_id: str | None = None,
+        reason: str | None = None,
+        actor_role: str | None = None,
+    ) -> Booking:
+        """Déplace atomiquement un RDV actif vers un nouveau créneau du même service.
+
+        Guide §4.3 et cahier des charges UX (« Reprogrammer » garde l'institution
+        et le service, ne choisit qu'un nouveau créneau) :
+        - on réserve la place sur le NOUVEAU créneau d'abord (UPDATE conditionnel) ;
+        - si le nouveau créneau est plein → 409 `SLOT_FULL`, ancien RDV et ancien
+          créneau STRICTEMENT inchangés ;
+        - seulement ensuite on libère l'ancien créneau et met à jour le RDV,
+          le tout dans UNE SEULE transaction (1 commit).
+        - Rappel ré-armé (`reminder_sent_at` réinitialisé) pour la nouvelle heure.
+        """
+        booking = await self.get_booking(
+            org_id,
+            booking_id,
+            user_id=user_id,
+            staff_bypass=staff_bypass,
+            branch_id=branch_id,
+        )
+        if booking.slot_id == new_slot_id:
+            return booking  # idempotent : même créneau, aucun effet de bord
+        if booking.status not in ACTIVE_BOOKING_STATUSES:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_RESCHEDULABLE", "message": "Ce rendez-vous ne peut plus être reprogrammé"},
+            )
+
+        new_slot = await self.db.scalar(
+            select(Slot).where(Slot.id == new_slot_id, Slot.org_id == org_id)
+        )
+        if new_slot is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                {"code": "SLOT_NOT_FOUND", "message": "Nouveau créneau introuvable"},
+            )
+        if new_slot.branch_id != booking.branch_id or new_slot.service_id != booking.service_id:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "SLOT_MISMATCH", "message": "Le nouveau créneau doit appartenir au même service et à la même agence"},
+            )
+
+        if not staff_bypass:
+            branch = await self.db.get(Branch, booking.branch_id)
+            start_at, _ = slot_local_bounds(new_slot, branch_timezone_name(branch))
+            if start_at <= _now():
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    {"code": "SLOT_IN_PAST", "message": "Ce nouveau créneau a déjà commencé"},
+                )
+
+        conditions = [
+            Slot.id == new_slot_id,
+            Slot.org_id == org_id,
+            Slot.booked_count < Slot.capacity,
+            Slot.is_active.is_(True),
+            Slot.status.in_([SlotStatus.AVAILABLE, SlotStatus.BOOKED]),
+        ]
+        if not staff_bypass:
+            conditions.append(Slot.published.is_(True))
+
+        result = await self.db.execute(
+            update(Slot)
+            .where(*conditions)
+            .values(booked_count=Slot.booked_count + 1, updated_at=_now())
+        )
+        if result.rowcount != 1:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "SLOT_FULL", "message": "Le nouveau créneau est complet ou indisponible"},
+            )
+
+        await self.db.execute(
+            update(Slot)
+            .where(Slot.id == new_slot_id, Slot.org_id == org_id, Slot.booked_count >= Slot.capacity)
+            .values(status=SlotStatus.BOOKED)
+        )
+        old_slot_id = booking.slot_id
+        await self._release_slot(old_slot_id)
+
+        now = _now()
+        booking.slot_id = new_slot.id
+        booking.date = new_slot.date
+        booking.updated_at = now
+        booking.reminder_sent_at = None  # le nouveau horaire mérite un nouveau rappel
+        booking.expires_at = now + timedelta(minutes=PENDING_TTL_MINUTES) if booking.status == BookingStatus.PENDING else None
+
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=AuditAction.BOOKING_RESCHEDULED,
+            actor_id=user_id,
+            actor_role=actor_role,
+            target_type="booking",
+            target_id=booking.id,
+            extra={"old_slot_id": old_slot_id, "new_slot_id": new_slot.id, "reason": reason},
+            commit=False,
+        )
+        try:
+            await self.db.commit()
+        except IntegrityError:
+            await self.db.rollback()
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "SLOT_FULL", "message": "Conflit lors de la reprogrammation"},
+            )
+        await self.db.refresh(booking)
+        return booking
+
+    async def convert_to_ticket(
+        self,
+        org_id: str,
+        booking_id: str,
+        *,
+        user_id: str | None = None,
+        staff_bypass: bool = False,
+        branch_id: str | None = None,
+        actor_role: str | None = None,
+    ) -> tuple[Booking, dict]:
+        """Transforme un RDV confirmé du jour en ticket de file active via `TicketService`.
+
+        - Passe par `TicketService.create_ticket` (jamais d'INSERT direct dans
+          `tickets`) → hérite de l'idempotence, de la règle 1 ticket actif par
+          utilisateur, de QAPE et de `_announce_queue_change()`.
+        - `client_action_id` déterministe `rdv-convert-{booking.id}` : un rejeu
+          réseau ou un crash entre la création du ticket et la mise à jour du
+          RDV ne crée JAMAIS un second ticket.
+        - Le RDV converti passe à `completed` et `linked_ticket_id` est posé ;
+          un appel suivant renvoie le même ticket de façon idempotente.
+        """
+        from zoneinfo import ZoneInfo
+        from app.models.ticket import Ticket
+        from app.schemas.ticket import CreateTicketRequest
+        from app.services.ticket_service import TicketService
+
+        booking = await self.get_booking(
+            org_id,
+            booking_id,
+            user_id=user_id,
+            staff_bypass=staff_bypass,
+            branch_id=branch_id,
+        )
+
+        inactive_statuses = {"cancelled", "expired", "absent", "done"}
+        if booking.linked_ticket_id:
+            linked = await self.db.get(Ticket, booking.linked_ticket_id)
+            if linked is not None:
+                st = linked.status.value if hasattr(linked.status, "value") else str(linked.status)
+                if st not in inactive_statuses:
+                    return booking, linked_response_dict(linked)
+
+        if booking.status != BookingStatus.CONFIRMED:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_CONFIRMED", "message": "Seul un rendez-vous confirmé peut être transformé en ticket"},
+            )
+        if not booking.user_id:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_USER_REQUIRED", "message": "Ce rendez-vous n'est pas rattaché à un compte client"},
+            )
+
+        branch = await self.db.get(Branch, booking.branch_id)
+        tz_name = branch_timezone_name(branch)
+        today_local = datetime.now(ZoneInfo(tz_name)).date()
+        if booking.date != today_local:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_TODAY", "message": "La conversion en ticket sur place est possible uniquement le jour du rendez-vous"},
+            )
+
+        ticket_resp = await TicketService(self.db).create_ticket(
+            CreateTicketRequest(
+                agency_id=booking.branch_id,
+                service_id=booking.service_id,
+                priority="standard",
+                client_action_id=f"rdv-convert-{booking.id}"[:64],
+            ),
+            booking.user_id,
+            org_id,
+        )
+        ticket_dict = ticket_resp.model_dump(mode="json") if hasattr(ticket_resp, "model_dump") else dict(ticket_resp)
+
+        booking.linked_ticket_id = ticket_dict["id"]
+        booking.status = BookingStatus.COMPLETED
+        booking.updated_at = _now()
+        await self._release_slot(booking.slot_id)
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=AuditAction.BOOKING_CONVERTED,
+            actor_id=user_id,
+            actor_role=actor_role,
+            target_type="booking",
+            target_id=booking.id,
+            extra={"ticket_id": booking.linked_ticket_id},
+            commit=False,
+        )
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return booking, ticket_dict
 
     # ── Maintenance planifiée (Tâche 6 : rappels/absences fiables et idempotents) ──
 

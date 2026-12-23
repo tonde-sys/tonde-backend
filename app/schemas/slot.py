@@ -128,6 +128,23 @@ class CancelBookingRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=200)
 
 
+class RescheduleBookingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Accepte `slot_id` (canonique) ou `new_slot_id` (auto-documenté).
+    slot_id: str | None = Field(default=None, max_length=36)
+    new_slot_id: str | None = Field(default=None, max_length=36)
+    reason: str | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def _require_slot(self) -> "RescheduleBookingRequest":
+        if not (self.new_slot_id or self.slot_id):
+            raise ValueError("slot_id du nouveau créneau requis")
+        return self
+
+    def target_slot_id(self) -> str:
+        return (self.new_slot_id or self.slot_id) or ""
+
+
 class BookingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
