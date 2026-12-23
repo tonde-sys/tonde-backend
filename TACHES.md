@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 21/12/2026 | Lots 1 à 5 livrés, `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 6 livrés, `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -166,14 +166,20 @@ ne se branche qu'après vérification : tests verts, imports publics identiques.
   pour rester compatibles avec les tests qui patchent `app.services.ticket_service.<redis>`.
   Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
 
-Taille de `ticket_service.py` après le lot 5 : ~3 613 lignes (4 318 au départ).
+- Lot 6 — `app/services/tickets/reading.py` (`TicketReadingMixin` : `get_ticket`,
+  `get_active_ticket`, `get_history`, `get_ws_snapshot`, `list_queue`, `list_held_tickets`,
+  `HELD_TICKETS_MAX_AGE`). `TicketService` hérite du mixin. `get_history` lit Redis via la façade
+  pour rester compatible avec les tests qui patchent `app.services.ticket_service.<redis>`.
+  Vérifié : `pytest tests/test_ticket_service.py tests/test_queue_listing.py
+  tests/test_ticket_visibility.py tests/test_queue_degradation.py
+  tests/test_lot4_lecture_sans_ecriture.py` → 68 passés ; suite complète → 988 passés,
+  43 ignorés, 1 échec non lié (`test_qape_rate_limiter.py`, test de timing) qui repasse vert
+  seul.
+
+Taille de `ticket_service.py` après le lot 6 : ~3 236 lignes (4 318 au départ).
 
 **Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
-1. `responses.py` : `_build_response`, `_fill_eta_metadata`, `_fill_context_names`,
-   `_fill_context_names_bulk`, `_fill_client_identity`.
-2. `reading.py` : `get_ticket`, `get_active_ticket`, `get_history`, `get_ws_snapshot`, `list_queue`,
-   `list_held_tickets`.
-3. `creation.py` : `create_ticket`, `_create_ticket`, `_create_qape_ticket`,
+1. `creation.py` : `create_ticket`, `_create_ticket`, `_create_qape_ticket`,
    `_replay_qape_committed`, `issue_paper_ticket`, `claim_paper_ticket`, `_enforce_daily_limit`.
 4. `calling.py` : `call_next`, `_pop_and_call`, `recall`, `start_serving`, `complete_ticket`,
    `mark_absent`, `mark_incomplete`, `auto_mark_absent`, `send_absent_warning`, `_grace_deadline`.
