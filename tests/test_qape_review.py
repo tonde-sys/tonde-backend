@@ -60,12 +60,14 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
                          slug=uuid.uuid4().hex, sector='other')
     await _insert_legacy(db, 'organizations', id=other, name='other review',
                          slug=uuid.uuid4().hex, sector='other')
-    branch = Branch(name='test', slug=uuid.uuid4().hex, sector='other', org_id=org,
-                    is_open=True, opens_at='00:00', closes_at='23:59')
-    db.add(branch); await db.flush()
+    # Branches aussi en SQL brut : `Branch.timezone` (migration 031) n'existe pas
+    # sur une base figée à la 017, et l'ORM l'envoie au flush.
+    branch_id = str(uuid.uuid4())
+    await _insert_legacy(db, 'branches', id=branch_id, name='test', slug=uuid.uuid4().hex,
+                         sector='other', org_id=org, is_open=True, opens_at='00:00', closes_at='23:59')
     svc = str(uuid.uuid4())
     await _insert_legacy(db, 'services', id=svc, org_id=org,
-                         branch_id=branch.id, name='test')
+                         branch_id=branch_id, name='test')
     # Les utilisateurs aussi : `User` porte désormais `deleted_at`/`deleted_email_hash`
     # (migration 024), absents d'une base figée à la 017.
     client = str(uuid.uuid4())
@@ -84,14 +86,19 @@ async def setup_review(db, *, mode='REVIEW_REQUIRED'):
         if user_org is not None:
             values['org_id'] = user_org
         await _insert_legacy(db, 'users', casts={'role': 'userrole'}, **values)
-    db.add(Employee(org_id=org, agency_id=branch.id, user_id=agent,
-                    role=UserRole.SUPERVISOR, status=EmployeeStatus.ACTIVE))
+    await _insert_legacy(db, 'employees', id=str(uuid.uuid4()), org_id=org,
+                         agency_id=branch_id, user_id=agent, role='SUPERVISOR',
+                         status='ACTIVE', casts={'role': 'userrole', 'status': 'employeestatus'})
     policy_config = config()
     policy_config['redis_unavailable'] = mode
-    db.add(AbusePolicy(org_id=org, service_id=svc, version=1,
-                       enabled=True, config=policy_config))
+    import json as _json
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    await _insert_legacy(db, 'abuse_policies', id=str(uuid.uuid4()), org_id=org,
+                         service_id=svc, version=1, enabled=True,
+                         config=_json.dumps(policy_config), created_at=now_naive, updated_at=now_naive,
+                         casts={'config': 'jsonb'})
     await db.commit()
-    ids = org, other, branch.id, svc, client, agent, other_agent, ordinary
+    ids = org, other, branch_id, svc, client, agent, other_agent, ordinary
     return ids
 
 

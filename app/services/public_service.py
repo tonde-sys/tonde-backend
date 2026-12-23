@@ -195,7 +195,6 @@ class PublicQueueService:
                 "longitude": branch.longitude,
                 "opens_at": branch.opens_at,
                 "closes_at": branch.closes_at,
-                "timezone": branch.timezone,
                 # Calculé (horaires + interrupteur manuel), pas la colonne brute :
                 # une agence peut être « ouverte » à 22 h si l'admin l'a forcée.
                 "is_open": is_branch_open_now(branch),
