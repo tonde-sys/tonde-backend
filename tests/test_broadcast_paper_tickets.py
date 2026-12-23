@@ -322,7 +322,9 @@ def test_la_migration_025_suit_la_024_et_garde_une_seule_tete():
     # Une seule tête : toute nouvelle migration doit s'enchaîner, jamais bifurquer.
     heads = script.get_heads()
     assert len(heads) == 1, f"têtes multiples : {heads}"
-    assert heads[0] == "029_rbac_modules_permissions"
+    # Toute nouvelle migration s'enchaîne et met à jour cette tête unique.
+    assert heads[0] == "030_slots_unique_grid"
+    assert script.get_revision("030_slots_unique_grid").down_revision == "029_rbac_modules_permissions"
     assert script.get_revision("029_rbac_modules_permissions").down_revision == "028_slots_and_bookings"
     assert script.get_revision("028_slots_and_bookings").down_revision == "027_counter_services"
     assert script.get_revision("027_counter_services").down_revision == "026_legal_documents"
