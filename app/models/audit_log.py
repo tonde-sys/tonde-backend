@@ -59,6 +59,17 @@ class AuditAction:
     # qui le scanne. Le rattachement change le propriétaire d'un ticket.
     PAPER_TICKET_ISSUED = "paper_ticket_issued"
     PAPER_TICKET_CLAIMED = "paper_ticket_claimed"
+    # Lot B : créneaux et réservations (traçabilité Tâche 6).
+    SLOT_CREATED = "slot_created"
+    SLOT_UPDATED = "slot_updated"
+    SLOT_DELETED = "slot_deleted"
+    BOOKING_CREATED = "booking_created"
+    BOOKING_CANCELLED = "booking_cancelled"
+    BOOKING_CONFIRMED = "booking_confirmed"
+    BOOKING_STATUS_CHANGED = "booking_status_changed"
+    BOOKING_EXPIRED = "booking_expired"
+    BOOKING_RESCHEDULED = "booking_rescheduled"
+    BOOKING_CONVERTED = "booking_converted"
 
 
 class AuditLog(Base):

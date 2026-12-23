@@ -150,6 +150,81 @@ async def assert_branch_access(
     return branch
 
 
+async def assert_module_enabled_for_org(db: AsyncSession, org_id: str, module_id: str) -> None:
+    """Vérifie qu'un module n'est pas explicitement désactivé pour l'organisation.
+
+    Utilisé aussi sur les routes visiteur (qui ne passent pas par
+    `assert_module_access` réservé au staff). Sans ligne `org_modules`, le
+    module est considéré actif (comportement historique et `default_enabled`).
+    """
+    from app.models.org_module import OrgModule
+
+    enabled = await db.scalar(
+        select(OrgModule.enabled).where(
+            OrgModule.org_id == org_id,
+            OrgModule.module_id == module_id,
+        )
+    )
+    if enabled is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "MODULE_DISABLED", "message": "Ce module est désactivé pour cette institution"},
+        )
+
+
+async def assert_module_access(
+    db: AsyncSession,
+    user: User,
+    org_id: str,
+    module_id: str,
+    *,
+    permission: str = "view",
+) -> None:
+    """
+    Vérifie qu'un module métier (`slots`, `rdv`…) est actif pour l'institution et
+    que l'utilisateur staff dispose de la permission demandée.
+
+    - Un module explicitement désactivé dans `org_modules` refuse tout accès (403).
+    - ADMIN_ORG / SUPER_ADMIN passent toujours (sauf module désactivé).
+    - Si des lignes `UserModulePermission` existent pour cet utilisateur et ce
+      module, elles font foi ; sinon le rôle sert de repli (SUPERVISOR+ écriture,
+      AGENT lecture par défaut, écriture seulement si `can_write`/`can_create`).
+    """
+    from app.models.org_module import OrgModule
+    from app.models.user_module_permission import UserModulePermission
+    row = await db.scalar(
+        select(OrgModule).where(OrgModule.org_id == org_id, OrgModule.module_id == module_id)
+    )
+    if row is not None and not row.enabled:
+        raise forbidden("Ce module est désactivé pour cette institution", code="MODULE_DISABLED")
+
+    if user.role in ORG_WIDE_ROLES:
+        return
+
+    perm_row = await db.scalar(
+        select(UserModulePermission).where(
+            UserModulePermission.user_id == user.id,
+            UserModulePermission.org_id == org_id,
+            UserModulePermission.module_id == module_id,
+        )
+    )
+    if perm_row is not None:
+        if permission == "view" and perm_row.can_view:
+            return
+        if permission == "create" and (perm_row.can_create or perm_row.can_write or perm_row.can_admin):
+            return
+        if permission == "write" and (perm_row.can_write or perm_row.can_admin):
+            return
+        raise forbidden("Permission refusée sur ce module", code="MODULE_PERMISSION_DENIED")
+
+    # Pas de ligne explicite : repli par rôle.
+    if permission == "view" and user.role != UserRole.CLIENT:
+        return
+    if permission in ("create", "write") and ROLE_RANK.get(user.role, 0) >= ROLE_RANK[UserRole.SUPERVISOR]:
+        return
+    raise forbidden("Permission refusée sur ce module", code="MODULE_PERMISSION_DENIED")
+
+
 def assert_can_assign_role(actor: User, target_role: UserRole) -> None:
     """
     Empêche l'escalade de privilèges lors de la création/modification d'un employé.

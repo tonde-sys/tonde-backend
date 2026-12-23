@@ -195,6 +195,7 @@ class PublicQueueService:
                 "longitude": branch.longitude,
                 "opens_at": branch.opens_at,
                 "closes_at": branch.closes_at,
+                "timezone": branch.timezone,
                 # Calculé (horaires + interrupteur manuel), pas la colonne brute :
                 # une agence peut être « ouverte » à 22 h si l'admin l'a forcée.
                 "is_open": is_branch_open_now(branch),
@@ -258,6 +259,8 @@ class PublicQueueService:
                 "description": service.description,
                 "ticket_prefix": service.ticket_prefix,
                 "avg_duration_minutes": service.avg_duration_minutes,
+                "requirements": service.requirements,
+                "booking_requires_confirmation": service.booking_requires_confirmation,
                 "is_active": service.is_active,
                 # Conservé tel quel : cette route remplace `ServiceService.list`,
                 # qui exposait déjà `created_at`. Le retirer casserait un

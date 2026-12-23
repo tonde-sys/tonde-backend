@@ -149,6 +149,19 @@ class QueueScheduler:
         except Exception:
             logger.exception('QAPE recovery scan failed (check migration 017)')
 
+        # Maintenance RDV (Lot B, Tâche 6) : expiration des `pending` à TTL,
+        # rappels et absences automatiques. Placée AVANT les échéances Redis et
+        # hors de `mark_once` : elle s'appuie sur des `UPDATE ... WHERE` avec
+        # rowcount (sûrs en multi-instances) et continue même si Redis est down.
+        try:
+            from app.services.booking_notifications import run_booking_maintenance
+
+            async with self._session_factory() as rdv_session:
+                rdv_stats = await run_booking_maintenance(rdv_session)
+                stats.update(rdv_stats)
+        except Exception as exc:  # noqa: BLE001 — une passe RDV n'arrête jamais le scheduler
+            logger.error(f"Scheduler : maintenance RDV échouée : {exc}", exc_info=True)
+
         for org_id, ticket_id in await claim_due_deadlines(DEADLINE_WARNING, now_ts):
             if await self._safely(org_id, ticket_id, "avertissement", "send_absent_warning"):
                 stats["warnings"] += 1
