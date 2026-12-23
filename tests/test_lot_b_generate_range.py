@@ -193,6 +193,60 @@ async def test_ancien_appel_date_seul_reste_compatible(db_session):
     assert [(s.start_time, s.end_time) for s in slots] == [("09:00", "09:30")]
 
 
+@pytest.mark.asyncio
+async def test_contrat_http_generate_range(db_engine, monkeypatch):
+    """POST /generate-range renvoie une liste enrichie et idempotente."""
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.core.database import get_db
+    from app.core.deps import get_current_supervisor
+    from app.main import app
+
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def override_get_db():
+        async with factory() as session:
+            yield session
+
+    async with factory() as setup:
+        org, branch, service = await _ctx(setup)
+        from app.models.user import User, UserRole
+        staff = User(
+            id=f"staff-{date.today().isoformat()}",
+            phone="+25799999999", role=UserRole.ADMIN_ORG, org_id=org.id, is_active=True,
+        )
+        setup.add(staff)
+        await setup.commit()
+
+    async def override_supervisor():
+        return staff
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_supervisor] = override_supervisor
+    try:
+        monday = _next_weekday()
+        payload = _request(monday, monday + timedelta(days=4), weekdays=[0, 2, 4]).model_dump(mode="json")
+        url = f"/api/v1/organizations/{org.id}/branches/{branch.id}/generate-range?service_id={service.id}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            first = await client.post(url, json=payload)
+            second = await client.post(url, json=payload)
+
+        assert first.status_code == 201
+        body = first.json()
+        assert body["success"] is True
+        assert isinstance(body["data"], list) and len(body["data"]) == 12
+        assert all({"id", "date", "start_time", "end_time", "capacity"} <= set(x) for x in body["data"])
+        assert [(x["date"], x["start_time"]) for x in body["data"]] == sorted(
+            (x["date"], x["start_time"]) for x in body["data"]
+        )
+        assert {x["id"] for x in second.json()["data"]} == {x["id"] for x in body["data"]}
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_weekdays_invalides_rejetes():
     from pydantic import ValidationError
 
