@@ -14,6 +14,7 @@ Ce que ces tests protègent :
 """
 from __future__ import annotations
 
+import uuid
 from datetime import date, timedelta
 
 import pytest
@@ -245,6 +246,87 @@ async def test_contrat_http_generate_range(db_engine, monkeypatch):
         assert {x["id"] for x in second.json()["data"]} == {x["id"] for x in body["data"]}
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_generate_range_refuse_service_hors_branche(db_session):
+    """ÉLEVÉ : on ne peut pas générer des créneaux pour un service d'une autre agence."""
+    org, branch, service = await _ctx(db_session)
+    from tests.test_ticket_service import _create_test_agency, _create_test_service
+
+    from app.models.branch import Branch
+
+    other_branch = Branch(
+        org_id=org.id, name="Autre agence",
+        slug=f"agence-autre-{uuid.uuid4().hex[:8]}",
+        sector="bank", is_active=True, is_open=True,
+        opens_at="00:00", closes_at="23:59",
+    )
+    db_session.add(other_branch)
+    await db_session.commit()
+    other_service = await _create_test_service(db_session, other_branch.id, org.id)
+    monday = _next_weekday()
+
+    with pytest.raises(HTTPException) as caught:
+        await SlotService(db_session).generate_slots_range(
+            org.id, branch.id, other_service.id,
+            _request(monday, monday + timedelta(days=1)),
+        )
+    assert caught.value.status_code == 404
+    assert caught.value.detail["code"] == "SERVICE_NOT_FOUND"
+    assert (await db_session.scalars(select(Slot))).all() == []
+
+
+@pytest.mark.asyncio
+async def test_generate_range_refuse_service_hors_org(db_session):
+    """ÉLEVÉ : un service d'une autre organisation est refusé."""
+    org, branch, _ = await _ctx(db_session)
+    from app.models.branch import Branch
+    from app.models.organization import Organization
+
+    org2 = Organization(
+        name="Autre org", slug=f"org-autre-{uuid.uuid4().hex[:8]}",
+        sector="bank", country="Burundi",
+    )
+    db_session.add(org2)
+    await db_session.commit()
+    branch2 = Branch(
+        org_id=org2.id, name="Agence O2",
+        slug=f"agence-org2-{uuid.uuid4().hex[:8]}",
+        sector="bank", is_active=True, is_open=True,
+        opens_at="00:00", closes_at="23:59",
+    )
+    db_session.add(branch2)
+    await db_session.commit()
+    service2 = await _create_test_service(db_session, branch2.id, org2.id)
+    monday = _next_weekday()
+
+    with pytest.raises(HTTPException) as caught:
+        await SlotService(db_session).generate_slots_range(
+            org.id, branch.id, service2.id,
+            _request(monday, monday + timedelta(days=1)),
+        )
+    assert caught.value.status_code == 404
+    assert caught.value.detail["code"] == "SERVICE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_panne_db_au_commit_ne_renvoie_pas_succes(db_session, monkeypatch):
+    """ÉLEVÉ : une vraie panne DB doit remonter, pas 201 avec data vide."""
+    from sqlalchemy.exc import OperationalError
+
+    org, branch, service = await _ctx(db_session)
+    monday = _next_weekday()
+
+    async def _boom():
+        raise OperationalError("INSERT", {}, Exception("disk full"))
+
+    monkeypatch.setattr(db_session, "commit", _boom)
+    with pytest.raises(OperationalError):
+        await SlotService(db_session).generate_slots_range(
+            org.id, branch.id, service.id,
+            _request(monday, monday + timedelta(days=1)),
+        )
 
 
 def test_weekdays_invalides_rejetes():
