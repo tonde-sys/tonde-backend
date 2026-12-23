@@ -106,6 +106,7 @@ async def run_booking_maintenance(
     doit jamais empêcher l'expiration des réservations en attente (ou l'inverse).
     """
     from app.services.booking_service import BookingService
+    from app.services.slot_alert_service import safe_notify_slot_alerts
 
     stats = {"booking_expired": 0, "booking_reminders": 0, "booking_auto_absent": 0}
     svc = BookingService(db)
@@ -121,6 +122,7 @@ async def run_booking_maintenance(
                 body="Votre demande en attente a expiré faute de validation dans le délai imparti.",
                 event_type="booking_expired",
             )
+            await safe_notify_slot_alerts(db, [booking.slot_id], exclude_user_id=booking.user_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("Maintenance RDV (expiration pending) échouée : %s", exc, exc_info=True)
         await db.rollback()
@@ -151,6 +153,7 @@ async def run_booking_maintenance(
                 body=f"Votre rendez-vous du {booking.date.isoformat()} a été marqué non honoré faute de présentation à l'heure prévue.",
                 event_type="booking_absent",
             )
+            await safe_notify_slot_alerts(db, [booking.slot_id], exclude_user_id=booking.user_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("Maintenance RDV (absences) échouée : %s", exc, exc_info=True)
         await db.rollback()
