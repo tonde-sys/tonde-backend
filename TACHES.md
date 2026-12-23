@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 6 livrés, `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 7 livrés, `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -178,18 +178,28 @@ ne se branche qu'après vérification : tests verts, imports publics identiques.
 
 Taille de `ticket_service.py` après le lot 6 : ~3 236 lignes (4 318 au départ).
 
+- Lot 7 — `app/services/tickets/creation.py` (`TicketCreationMixin` : `create_ticket`,
+  `_create_ticket`, `_create_qape_ticket`, `_replay_qape_committed`, `issue_paper_ticket`,
+  `claim_paper_ticket`, `_enforce_daily_limit`). `TicketService` hérite du mixin. Les appels
+  Redis, QAPE et services (`add_to_queue`, `get_queue_size`,
+  `acquire_ticket_creation_lock`, `release_ticket_creation_lock`, `OutboxService`,
+  `AuditService`, `QapeDecisionEngine`) passent par la façade pour rester compatibles avec
+  les tests qui patchent `app.services.ticket_service.<nom>`. Vérifié : `pytest` sur 13
+  fichiers du domaine → 105 passés, 33 ignorés ; suite complète → 989 passés, 43 ignorés,
+  366 warnings.
+
+Taille de `ticket_service.py` après le lot 7 : ~2 530 lignes (4 318 au départ).
+
 **Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
-1. `creation.py` : `create_ticket`, `_create_ticket`, `_create_qape_ticket`,
-   `_replay_qape_committed`, `issue_paper_ticket`, `claim_paper_ticket`, `_enforce_daily_limit`.
-4. `calling.py` : `call_next`, `_pop_and_call`, `recall`, `start_serving`, `complete_ticket`,
+1. `calling.py` : `call_next`, `_pop_and_call`, `recall`, `start_serving`, `complete_ticket`,
    `mark_absent`, `mark_incomplete`, `auto_mark_absent`, `send_absent_warning`, `_grace_deadline`.
-5. `lifecycle.py` : `cancel_ticket`, `return_to_queue`, `requeue_after_counter_close`,
+2. `lifecycle.py` : `cancel_ticket`, `return_to_queue`, `requeue_after_counter_close`,
    `requeue_ticket`, `close_ticket`, `transfer_ticket`, `decide_priority`, `_transition`,
    `_leave_queue`, `_release_counter`.
-6. `maintenance.py` : `expire_stale_tickets`, `_expire_waiting_of_closed_branches`,
+3. `maintenance.py` : `expire_stale_tickets`, `_expire_waiting_of_closed_branches`,
    `rebuild_queue`, `rebuild_deadlines`, `repair_open_branches`, `alert_long_waits`,
    `alert_eta_milestones`, `_notify_expired`.
-7. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
+4. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
    `_avg_service_seconds`, `avg_service_seconds_batch`, `_count_waiting_in_db`.
 
 **Méthode pour chaque lot.**
