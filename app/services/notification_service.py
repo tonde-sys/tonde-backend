@@ -260,6 +260,9 @@ class NotificationService:
                 {
                     "id": n.id, "ticket_id": n.ticket_id, "title": n.title, "body": n.body,
                     "is_read": n.is_read, "created_at": n.created_at,
+                    # Permet au centre de notifications mobile d'ouvrir l'onglet
+                    # Rendez-vous pour une notification sans ticket associé.
+                    "type": "ticket" if n.ticket_id is not None else "booking",
                 }
                 for n in rows
             ],
