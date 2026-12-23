@@ -16,7 +16,7 @@ Source : décision du chef sur la PR #22 (« multi-jours = lot séparé ») + re
 - **`weekdays`** = `list[StrictInt]` 0=lundi..6=dimanche ; `None`/absent = tous les jours. `StrictInt` refuse les booléens (`True`).
 - **Limites** : 31 jours max (`RANGE_TOO_LONG`), 1000 créneaux par requête (`TOO_MANY_SLOTS`), 500/jour (via `_pairs`), dates passées refusées (`PAST_DATE`), plage inversée (`INVALID_DATE_RANGE`).
 - **Atomicité** : réutilisation des primitives `_pairs`/`_validate_range` (pas d'appel en boucle à `generate_slots` qui commiterait par jour) → **un seul commit** pour toute la plage.
-- **Concurrence** : `uq_slots_grid` (migration 030) + `except` sur le commit → relecture idempotente (jamais 500).
+- **Concurrence** : `uq_slots_grid` (migration 030) + `IntegrityError` limité à `uq_slots_grid` → relecture idempotente ; toute autre panne DB est relancée (fail-closed).
 - **Validation `HH:MM`** partagée sur les deux schémas (rejette `99:99`, `9:0`, `25:00`, `09:60` en 422).
 - **Réponse** : `data` reste une liste, enrichie de façon additive `{id, date, start_time, end_time, capacity}`, triée par `(date, start_time)`.
 - **Aucune migration** : `uq_slots_grid` suffit.
@@ -27,6 +27,7 @@ Source : décision du chef sur la PR #22 (« multi-jours = lot séparé ») + re
 |-------|------|-----|-------|--------|
 | Reproducer | `tests/test_lot_b_generate_range.py` (11) | `ImportError: SlotGridGenerateRequest` | 11 passés | `d6c4090` → `6790f30` |
 | Contrat HTTP | +1 test ASGI (`generate-range`) | URL de test erronée (`/slots/generate-range`) | 12 passés | `38e4afe` |
+| Revue ECC (2 HIGH) | +3 tests (`service_id` hors branche / hors org, panne DB) | `DID NOT RAISE` | 15 passés | `1844594` → `f5befc2` |
 
 ## Garanties
 
@@ -44,15 +45,18 @@ Source : décision du chef sur la PR #22 (« multi-jours = lot séparé ») + re
 | 10 | `weekdays` invalides (`[]`, `[7]`, `[-1]`, `[True]`) → 422 | `test_weekdays_invalides_rejetes` | PASS |
 | 11 | `HH:MM` invalides → 422 | `test_heures_invalides_rejetees` | PASS |
 | 12 | `POST /generate-range` HTTP : 201, liste enrichie triée, idempotente | `test_contrat_http_generate_range` | PASS |
+| 13 | `service_id` d'une autre branche refusé (`SERVICE_NOT_FOUND`) | `test_generate_range_refuse_service_hors_branche` | PASS |
+| 14 | `service_id` d'une autre org refusé (`SERVICE_NOT_FOUND`) | `test_generate_range_refuse_service_hors_org` | PASS |
+| 15 | Panne DB au commit relancée, jamais 201 vide | `test_panne_db_au_commit_ne_renvoie_pas_succes` | PASS |
 
 ## Commandes
 
 ```bash
-.venv/bin/python -m pytest tests/test_lot_b_generate_range.py tests/test_lot_b_generate.py -q  # 23 passed
-.venv/bin/python -m pytest -q --tb=short                                                        # 805 passed, 263 skipped, 0 failed (190 s)
+.venv/bin/python -m pytest tests/test_lot_b_generate_range.py tests/test_lot_b_generate.py -q  # 26 passed
+.venv/bin/python -m pytest -q --tb=short                                                        # 808 passed, 263 skipped, 0 failed (188 s)
 ```
 
-Base `e7395ef` : 793 passés. Branche : **805 passés** (+12), zéro skip ajouté.
+Base `e7395ef` : 793 passés. Branche : **808 passés** (+15), zéro skip ajouté.
 
 ## Fichiers
 
