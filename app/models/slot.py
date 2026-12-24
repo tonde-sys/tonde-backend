@@ -10,7 +10,7 @@ multi-tenant. Statuts en enum Python (SAEnum pour la colonne).
 import uuid
 from datetime import datetime, date, timezone
 
-from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index, UniqueConstraint, text
+from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index, JSON, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -192,6 +192,61 @@ class SlotAlert(Base):
     target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class SlotRule(Base):
+    """Règle de génération de créneaux (Tâche 3) — table distincte de `slots`.
+
+    Types (`rule_type`) :
+    - `holiday`       : jour(s) férié(s) — journée entière non générée ;
+    - `closure`       : fermeture exceptionnelle (agence/service) — journée
+                        entière si `start_time`/`end_time` NULL, sinon plage ;
+    - `special_hours` : horaires spéciaux d'ouverture — seuls les créneaux
+                        contenus dans la fenêtre `[start_time, end_time)` sont
+                        générés (union des fenêtres du jour si plusieurs) ;
+    - `absence`       : absence d'un professionnel (`resource_id` requis) —
+                        exclut les créneaux assignés à cette ressource.
+
+    `branch_id` est obligatoire (règle propre à une agence, isolation `org_id`),
+    `service_id` NULL = tous les services de l'agence. `weekdays` NULL = tous les
+    jours de `[start_date, end_date]`, sinon liste d'entiers 0=lundi…6=dimanche.
+    Les règles ne sont jamais exposées aux visiteurs.
+    """
+    __tablename__ = "slot_rules"
+    __table_args__ = (
+        Index("ix_slot_rules_lookup", "org_id", "branch_id", "start_date", "end_date", "is_active"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    branch_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("branches.id", ondelete="CASCADE"), index=True
+    )
+    service_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("services.id", ondelete="CASCADE"), nullable=True
+    )
+    resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    rule_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    weekdays: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+    start_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    end_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    label: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
