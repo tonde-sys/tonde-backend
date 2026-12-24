@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 11 livrés (découpage fait), `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | #28 | — | 24/12/2026 | Lots 1 à 11 livrés (découpage fait), `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
