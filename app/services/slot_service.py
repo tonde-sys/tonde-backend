@@ -248,6 +248,14 @@ class SlotService:
         pairs = _grid(data)  # lève INVALID_SLOT_RANGE avant toute écriture
         await self._verify_service(org_id, branch_id, service_id)
 
+        # Tâche 3 : les règles actives (fériés, fermetures, horaires spéciaux,
+        # absences de ressources) excluent les créneaux à générer. Couche de
+        # génération uniquement : les routes visiteurs restent inchangées.
+        from app.services.slot_rule_service import SlotRuleService
+        allowed_pairs = await SlotRuleService(self.db).filter_pairs_for_date(
+            org_id, branch_id, service_id, data.resource_id, data.date, pairs
+        )
+
         existing = (await self.db.scalars(
             select(Slot).where(
                 Slot.org_id == org_id,
@@ -262,7 +270,7 @@ class SlotService:
             for s in existing if s.is_active
         ]
 
-        for start, end in pairs:
+        for start, end in allowed_pairs:
             if (start, end) in known:
                 continue
             cs, ce = _minutes(start), _minutes(end)
@@ -294,13 +302,18 @@ class SlotService:
             actor_id=actor_id,
             target_type="branch",
             target_id=branch_id,
-            extra={"branch_id": branch_id, "service_id": service_id, "date": data.date.isoformat()},
+            extra={
+                "branch_id": branch_id,
+                "service_id": service_id,
+                "date": data.date.isoformat(),
+                "excluded_by_rules": len(pairs) - len(allowed_pairs),
+            },
             commit=False,
         )
         await self.db.commit()
-        for slot in known.values():
-            await self.db.refresh(slot)
-        return [known[pair] for pair in pairs]
+        for pair in allowed_pairs:
+            await self.db.refresh(known[pair])
+        return [known[pair] for pair in allowed_pairs if known[pair].is_active]
 
     async def update_slot(
         self,

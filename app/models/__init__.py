@@ -47,6 +47,7 @@ from app.models.slot import (                         # noqa: F401  Lot B : cré
     BookingStatus,
     ACTIVE_BOOKING_STATUSES,
     SlotAlert,
+    SlotRule,
 )
 from app.models.org_module import OrgModule            # noqa: F401  Lot B : RBAC modules institution
 from app.models.user_module_permission import (          # noqa: F401  Lot B : RBAC permissions par module
