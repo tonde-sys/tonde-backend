@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 10 livrés, `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 11 livrés (découpage fait), `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -223,15 +223,26 @@ Taille de `ticket_service.py` après le lot 9 : 1 108 lignes (4 318 au départ).
 
 Taille de `ticket_service.py` après le lot 10 : 757 lignes (4 318 au départ).
 
-**Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
-1. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
-   `_avg_service_seconds`, `avg_service_seconds_batch`, `_count_waiting_in_db`.
-2. Restes de `ticket_service.py` (`_publish_queue_snapshot`, `_notify_queue_front`,
-   `_mark_queue_front_known`, `_publish_counter_activity`, `_log_action`,
-   `_announce_queue_change`, `_current_called_number`, `current_called_numbers`,
-   `_next_queue_sequence`, `_get_next_sequence`, `_eligible_service_ids`,
-   `_resolve_dispatch_service`) : à répartir ou à garder dans la façade (le fichier
-   reste le point d'entrée).
+- Lot 11 — `app/services/tickets/estimation.py` (`TicketEstimationMixin` :
+  `estimate_service_queues`, `estimate_ticket_wait_minutes`, `_avg_service_seconds`,
+  `avg_service_seconds_batch`, `_count_waiting_in_db`). `TicketService` hérite du mixin.
+  Vérifié : `pytest` sur 9 fichiers du domaine → 123 passés ; suite complète → 989 passés,
+  43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 11 : 643 lignes (4 318 au départ).
+
+**Découpage terminé.** Les méthodes restantes dans `ticket_service.py` sont les helpers
+transverses (atomiques) de la façade : `_publish_queue_snapshot`, `_queue_front_key`,
+`_mark_queue_front_known`, `_notify_queue_front`, `_publish_counter_activity`, `_log_action`,
+`_announce_queue_change`, `_to_response`, `presentation_deadline`, `_current_called_number`,
+`current_called_numbers`, `_next_queue_sequence`, `_get_next_sequence`, `_queue_entry`,
+`_eligible_service_ids`, `_resolve_dispatch_service`, ainsi que les constantes
+`QUEUE_FRONT_SIZE`, `QUEUE_FRONT_TTL_SECONDS`, `ETA_MILESTONES_MINUTES` et
+`STATUS_TO_LOG_ACTION` (réexportée). Le fichier reste le point d'entrée public.
+
+**Modules livrés.** `time_rules.py`, `presentation.py`, `statuses.py`, `lookups.py`,
+`access.py`, `responses.py`, `reading.py`, `creation.py`, `calling.py`, `lifecycle.py`,
+`maintenance.py`, `estimation.py`.
 
 **Méthode pour chaque lot.**
 - Copier le code tel quel dans le nouveau module (pas de réécriture, pas de renommage).
