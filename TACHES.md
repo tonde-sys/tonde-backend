@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 9 livrés, `ticket_service.py` gardé en façade |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | — | — | 23/12/2026 | Lots 1 à 10 livrés, `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -212,12 +212,26 @@ Taille de `ticket_service.py` après le lot 8 : 1 792 lignes (4 318 au départ).
 
 Taille de `ticket_service.py` après le lot 9 : 1 108 lignes (4 318 au départ).
 
+- Lot 10 — `app/services/tickets/maintenance.py` (`TicketMaintenanceMixin` :
+  `expire_stale_tickets`, `_expire_waiting_of_closed_branches`, `_notify_expired`,
+  `alert_long_waits`, `alert_eta_milestones`, `rebuild_queue`, `repair_open_branches`,
+  `rebuild_deadlines`). `TicketService` hérite du mixin. Les appels Redis
+  (`publish_event`, `mark_once`, `add_to_queue_if_absent`, `set_deadline`) passent par la
+  façade pour rester compatibles avec les tests qui patchent
+  `app.services.ticket_service.<nom>`. Vérifié : `pytest` sur 10 fichiers du domaine →
+  165 passés ; suite complète → 989 passés, 43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 10 : 757 lignes (4 318 au départ).
+
 **Prochains lots (un par PR, dans cet ordre, du plus sûr au plus risqué).**
-1. `maintenance.py` : `expire_stale_tickets`, `_expire_waiting_of_closed_branches`,
-   `rebuild_queue`, `rebuild_deadlines`, `repair_open_branches`, `alert_long_waits`,
-   `alert_eta_milestones`, `_notify_expired`.
-2. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
+1. `estimation.py` : `estimate_service_queues`, `estimate_ticket_wait_minutes`,
    `_avg_service_seconds`, `avg_service_seconds_batch`, `_count_waiting_in_db`.
+2. Restes de `ticket_service.py` (`_publish_queue_snapshot`, `_notify_queue_front`,
+   `_mark_queue_front_known`, `_publish_counter_activity`, `_log_action`,
+   `_announce_queue_change`, `_current_called_number`, `current_called_numbers`,
+   `_next_queue_sequence`, `_get_next_sequence`, `_eligible_service_ids`,
+   `_resolve_dispatch_service`) : à répartir ou à garder dans la façade (le fichier
+   reste le point d'entrée).
 
 **Méthode pour chaque lot.**
 - Copier le code tel quel dans le nouveau module (pas de réécriture, pas de renommage).
