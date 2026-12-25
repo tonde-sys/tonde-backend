@@ -29,7 +29,7 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-01 | Prouver l'absence de verrou sur GET ticket en PostgreSQL | P0 | ⬜ À faire | — | — | — | — |
 | B-02 | Ticket WebSocket éphémère à la place du JWT en query string | P0 | ⬜ À faire | — | — | — | — |
 | B-03 | Rate limiting WebSocket par utilisateur/guichet, plus par IP | P1 | ⬜ À faire | — | — | — | — |
-| B-04 | Découper `TicketService` par domaine | P1 | ⬜ À faire | — | — | — | — |
+| B-04 | Découper `TicketService` par domaine | P1 | 🔵 En cours | #28 | — | 24/12/2026 | Lots 1 à 11 livrés (découpage fait), `ticket_service.py` gardé en façade |
 | B-05 | Remontée d'erreurs externe (Sentry ou équivalent) | P1 | ⬜ À faire | — | — | — | `/metrics` déjà livré |
 | B-06 | Disponibilité mensuelle des créneaux + champ `published` | P1 | ⬜ À faire | — | — | — | Bloque M-06 |
 | B-07 | Endpoint de rappel de ticket pour le guichet | P1 | ⬜ À faire | — | — | — | Bloque D-04 |
@@ -38,6 +38,10 @@ Chaque tâche est autonome : un développeur peut la prendre sans relire l'analy
 | B-10 | Assainir l'historique Alembic sans réécrire le passé | P2 | ⬜ À faire | — | — | — | — |
 | B-11 | Réaligner le README backend sur l'état réel | P2 | ⬜ À faire | — | — | — | — |
 | B-12 | Figer la sémantique priorités et statut `TRANSFERRED` | P2 | ⬜ À faire | — | — | — | Lié D-06 |
+| B-13 | Verrou de réservation : empêcher la double prise du dernier créneau | P0 | ⬜ À faire | — | — | — | Scénario 1 |
+| B-14 | Règle de passage RDV / sans RDV | P0 | ⬜ À faire | — | — | — | Scénario 9 |
+| B-15 | Fermeture exceptionnelle d'un établissement | P1 | ⬜ À faire | — | — | — | Scénario 6 |
+| B-16 | No-show automatique des rendez-vous | P1 | ⬜ À faire | — | — | — | Scénario 7 |
 
 ### Déjà fait (hors liste, ne pas recréer)
 
@@ -125,26 +129,137 @@ entière. À coupler avec B-02 (identité portée par le ticket WS).
 
 ---
 
-### B-04 — Découper `TicketService` par domaine · P1
+### B-04 — Découper `TicketService` par domaine · P1 · 🔵 En cours
 
-**Problème.** `app/services/ticket_service.py` fait 4 318 lignes. C'est le point unique de
-complexité du backend : toute évolution touche le même fichier, la revue est difficile et le
-risque de régression élevé.
+**Problème.** `app/services/ticket_service.py` faisait ~4 300 lignes au départ. C'est le point
+unique de complexité du backend : toute évolution touche le même fichier, la revue est difficile
+et le risque de régression élevé.
 
-**À faire.**
-- Découper par domaine sans changer le comportement : lecture/position, création/QAPE, appel et
-  fin de service (call-next, serve, done), absence et repli, transfert, annulation, ETA/métadonnées.
-- Garder `TicketService` comme façade qui compose les modules internes, pour ne pas casser les
-  imports des routers, du scheduler et des tests.
-- Faire des PR successives et petites, une par découpage, pas une PR de 4 000 lignes.
-- Ne pas toucher aux invariants du moteur de file (règle 6 de `docs/CHARLE-TACHES.md`).
+**Règle absolue.** `app/services/ticket_service.py` n'est JAMAIS supprimé. Il devient une façade
+qui réexporte les noms publics des modules (`from app.services.tickets.X import Y`). Les routers,
+le scheduler et les tests continuent d'importer `app.services.ticket_service`. Un module extrait
+ne se branche qu'après vérification : tests verts, imports publics identiques.
+
+**Déjà livré.**
+- Lot 1 — `app/services/tickets/time_rules.py` : `BURUNDI_TZ`, `WEEKDAYS`, `as_utc`, `iso_utc`,
+  `to_epoch_ms`, `is_within_window`, `is_branch_open_now`. Réexportés par `ticket_service.py`.
+  Vérifié : `pytest tests/test_branch_hours.py tests/test_mobile_ux_contract.py` → 16 passés,
+  5 ignorés ; `pytest tests/test_ticket_service.py tests/test_queue_listing.py
+  tests/test_queue_engine_features.py tests/test_phase0_corrections.py
+  tests/test_phase7_absence_recovery.py` → 74 passés, 40 ignorés.
+- Lot 2 — `app/services/tickets/presentation.py` : `presentation_deadline`, `queue_entry`,
+  `to_response`. Les méthodes statiques de `TicketService` délèguent. Vérifié : suite complète
+  `pytest -q` → 989 passés, 43 ignorés.
+- Lot 3 — `app/services/tickets/statuses.py` (`ACTIVE_STATUSES`) et
+  `app/services/tickets/lookups.py` (`TicketLookupsMixin` : `_get_agency_for_creation`,
+  `_get_agency`, `_get_service`, `_get_service_row`, `_get_ticket_by_id`,
+  `_get_ticket_for_owner`, `_get_ticket_for_staff`, `_find_ticket`, `_find_by_client_action`,
+  `_get_active_ticket`). `TicketService` hérite du mixin. Vérifié : suite complète `pytest -q` →
+  989 passés, 43 ignorés.
+- Lot 4 — `app/services/tickets/access.py` (`ANY_COUNTER_ROLES` et `TicketAccessMixin` :
+  `_get_callable_counter`, `_verify_agent_assignment`, `_assert_counter_free`,
+  `_assert_staff_can_handle`, `_assert_staff_in_branch`). `TicketService` hérite du mixin.
+  Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
+- Lot 5 — `app/services/tickets/responses.py` (`TicketResponsesMixin` : `_build_response`,
+  `_fill_eta_metadata`, `_fill_context_names`, `_fill_context_names_bulk`, `_fill_client_identity`).
+  `TicketService` hérite du mixin. Les appels Redis de `_build_response` passent par la façade
+  pour rester compatibles avec les tests qui patchent `app.services.ticket_service.<redis>`.
+  Vérifié : suite complète `pytest -q` → 989 passés, 43 ignorés.
+
+- Lot 6 — `app/services/tickets/reading.py` (`TicketReadingMixin` : `get_ticket`,
+  `get_active_ticket`, `get_history`, `get_ws_snapshot`, `list_queue`, `list_held_tickets`,
+  `HELD_TICKETS_MAX_AGE`). `TicketService` hérite du mixin. `get_history` lit Redis via la façade
+  pour rester compatible avec les tests qui patchent `app.services.ticket_service.<redis>`.
+  Vérifié : `pytest tests/test_ticket_service.py tests/test_queue_listing.py
+  tests/test_ticket_visibility.py tests/test_queue_degradation.py
+  tests/test_lot4_lecture_sans_ecriture.py` → 68 passés ; suite complète → 988 passés,
+  43 ignorés, 1 échec non lié (`test_qape_rate_limiter.py`, test de timing) qui repasse vert
+  seul.
+
+Taille de `ticket_service.py` après le lot 6 : ~3 236 lignes (4 318 au départ).
+
+- Lot 7 — `app/services/tickets/creation.py` (`TicketCreationMixin` : `create_ticket`,
+  `_create_ticket`, `_create_qape_ticket`, `_replay_qape_committed`, `issue_paper_ticket`,
+  `claim_paper_ticket`, `_enforce_daily_limit`). `TicketService` hérite du mixin. Les appels
+  Redis, QAPE et services (`add_to_queue`, `get_queue_size`,
+  `acquire_ticket_creation_lock`, `release_ticket_creation_lock`, `OutboxService`,
+  `AuditService`, `QapeDecisionEngine`) passent par la façade pour rester compatibles avec
+  les tests qui patchent `app.services.ticket_service.<nom>`. Vérifié : `pytest` sur 13
+  fichiers du domaine → 105 passés, 33 ignorés ; suite complète → 989 passés, 43 ignorés,
+  366 warnings.
+
+Taille de `ticket_service.py` après le lot 7 : ~2 530 lignes (4 318 au départ).
+
+- Lot 8 — `app/services/tickets/calling.py` (`TicketCallingMixin` : `call_next`, `_pop_and_call`,
+  `recall`, `start_serving`, `complete_ticket`, `mark_absent`, `mark_incomplete`,
+  `auto_mark_absent`, `send_absent_warning`, `_grace_deadline`, ainsi que leurs helpers
+  `_schedule_absent_deadlines` et `_set_absent`, et la constante `MAX_STALE_QUEUE_ENTRIES`).
+  `TicketService` hérite du mixin ; la façade réexporte `MAX_STALE_QUEUE_ENTRIES`. Les appels
+  Redis et `publish_event` passent par la façade pour rester compatibles avec les tests qui
+  patchent `app.services.ticket_service.<nom>`. Vérifié : `pytest` sur 6 fichiers du domaine →
+  121 passés ; suite complète → 989 passés, 43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 8 : 1 792 lignes (4 318 au départ).
+
+- Lot 9 — `app/services/tickets/lifecycle.py` (`TicketLifecycleMixin` : `cancel_ticket`,
+  `return_to_queue`, `_recovery_deadline`, `requeue_after_counter_close`, `transfer_ticket`,
+  `decide_priority`, `requeue_ticket`, `close_ticket`, `_transition`, `_leave_queue`,
+  `_release_counter`, et la constante `STATUS_TO_LOG_ACTION` réexportée par la façade).
+  `TicketService` hérite du mixin. Les appels Redis et `publish_event` passent par la façade
+  pour rester compatibles avec les tests qui patchent `app.services.ticket_service.<nom>`.
+  Vérifié : `pytest` sur 9 fichiers du domaine → 168 passés ; suite complète → 989 passés,
+  43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 9 : 1 108 lignes (4 318 au départ).
+
+- Lot 10 — `app/services/tickets/maintenance.py` (`TicketMaintenanceMixin` :
+  `expire_stale_tickets`, `_expire_waiting_of_closed_branches`, `_notify_expired`,
+  `alert_long_waits`, `alert_eta_milestones`, `rebuild_queue`, `repair_open_branches`,
+  `rebuild_deadlines`). `TicketService` hérite du mixin. Les appels Redis
+  (`publish_event`, `mark_once`, `add_to_queue_if_absent`, `set_deadline`) passent par la
+  façade pour rester compatibles avec les tests qui patchent
+  `app.services.ticket_service.<nom>`. Vérifié : `pytest` sur 10 fichiers du domaine →
+  165 passés ; suite complète → 989 passés, 43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 10 : 757 lignes (4 318 au départ).
+
+- Lot 11 — `app/services/tickets/estimation.py` (`TicketEstimationMixin` :
+  `estimate_service_queues`, `estimate_ticket_wait_minutes`, `_avg_service_seconds`,
+  `avg_service_seconds_batch`, `_count_waiting_in_db`). `TicketService` hérite du mixin.
+  Vérifié : `pytest` sur 9 fichiers du domaine → 123 passés ; suite complète → 989 passés,
+  43 ignorés, 366 warnings.
+
+Taille de `ticket_service.py` après le lot 11 : 643 lignes (4 318 au départ).
+
+**Découpage terminé.** Les méthodes restantes dans `ticket_service.py` sont les helpers
+transverses (atomiques) de la façade : `_publish_queue_snapshot`, `_queue_front_key`,
+`_mark_queue_front_known`, `_notify_queue_front`, `_publish_counter_activity`, `_log_action`,
+`_announce_queue_change`, `_to_response`, `presentation_deadline`, `_current_called_number`,
+`current_called_numbers`, `_next_queue_sequence`, `_get_next_sequence`, `_queue_entry`,
+`_eligible_service_ids`, `_resolve_dispatch_service`, ainsi que les constantes
+`QUEUE_FRONT_SIZE`, `QUEUE_FRONT_TTL_SECONDS`, `ETA_MILESTONES_MINUTES` et
+`STATUS_TO_LOG_ACTION` (réexportée). Le fichier reste le point d'entrée public.
+
+**Modules livrés.** `time_rules.py`, `presentation.py`, `statuses.py`, `lookups.py`,
+`access.py`, `responses.py`, `reading.py`, `creation.py`, `calling.py`, `lifecycle.py`,
+`maintenance.py`, `estimation.py`.
+
+**Méthode pour chaque lot.**
+- Copier le code tel quel dans le nouveau module (pas de réécriture, pas de renommage).
+- Soit un mixin (les méthodes gardent `self.db`), soit une fonction pure réexportée.
+- Vérifier : `python -c "import app.main"`, `pytest -q` sur les tests du domaine touché, puis
+  **la suite complète** (`pytest -q`, ~10 min). Rien n'est validé sans un test vert.
+- Supprimer l'ancien code seulement quand les tests passent. Le fichier, lui, reste.
 
 **Critères d'acceptation.**
 - Le comportement et les signatures publiques ne changent pas.
 - La suite complète passe sans modifier les tests de contrat.
-- Chaque module découpé fait moins de ~1 000 lignes et a un rôle nommé.
+- Chaque module fait moins de ~1 000 lignes et a un rôle nommé.
+- `ticket_service.py` existe toujours et reste le point d'entrée importé par les routers.
 
 **Fichiers.** `app/services/ticket_service.py`, nouveaux modules sous `app/services/tickets/`, tests existants inchangés.
+
+**Vérification.** `pytest -q` plus `python -c "import app.main"`.
 
 ---
 
@@ -332,3 +447,105 @@ voulus, mais ils ne sont écrits nulle part : chaque client risque d'en inventer
 - Desktop et mobile appliquent le même mapping documenté.
 
 **Fichiers.** `app/schemas/ticket.py`, `docs/`, `docs/openapi.json` (selon B-08), clients concernés.
+
+---
+
+### B-13 — Verrou de réservation : empêcher la double prise du dernier créneau · P0
+
+**Problème.** Scénario « deux clients réservent le dernier créneau simultanément » :
+`BookingService.create_booking` (`app/services/booking_service.py:24-63`) lit le créneau puis
+l'écrit sans verrou (`SELECT … FOR UPDATE` absent), sans compare-and-set et sans contrainte unique
+en base. Deux transactions concurrentes peuvent réserver le même créneau. Aucun test ne couvre
+`BookingService`.
+
+**À faire.**
+- Poser un verrou de ligne sur le créneau (`SELECT … FOR UPDATE` en PostgreSQL) OU un
+  `UPDATE slots SET status='booked' WHERE id=:id AND status='available'` avec contrôle du nombre de
+  lignes affectées (compare-and-set), et vérifier le résultat dans tous les cas.
+- Ajouter une contrainte d'unicité en base (index unique partiel sur `slot_id` des réservations
+  actives) comme garde-fou, avec migration.
+- Renvoyer un code métier explicite (`409 SLOT_TAKEN`) au perdant, jamais un 500.
+- Tests : deux réservations concurrentes sur un créneau à une place → une seule réussit ;
+  test PostgreSQL si `PG_TEST_URL` est défini.
+
+**Critères d'acceptation.**
+- Sous concurrence, un seul `Booking` actif par créneau.
+- Le perdant reçoit `409` et peut choisir un autre créneau.
+- La suite existante reste verte.
+
+**Fichiers.** `app/services/booking_service.py`, `app/models/booking.py`, migration, `tests/`.
+
+**Vérification.** `pytest tests/ -q -k booking` (à créer) et, avec `PG_TEST_URL`, le test de concurrence.
+
+---
+
+### B-14 — Règle de passage RDV / sans RDV · P0
+
+**Problème.** Scénario « RDV et clients sans RDV arrivent simultanément » : `Ticket` ne porte aucun
+`booking_id`, les rendez-vous n'entrent jamais dans la file, et le seul ordre est
+`priority` puis ancienneté (`queue_score`). Aucune règle ne dit qui passe d'abord : deux agences
+feront deux choix différents, et un client avec RDV peut attendre derrière toute la file.
+
+**À faire.**
+- Écrire la règle dans `docs/` et la faire valider par l'équipe : ordre entre RDV à l'heure, RDV en
+  retard et clients sans RDV (fenêtre de tolérance, remise en file normale après X minutes).
+- Implémenter : lier le ticket au rendez-vous (`booking_id`), calculer un score qui applique la
+  règle au moment de l'appel, sans casser l'ordre priorité puis ancienneté pour les sans RDV.
+- Exposer le motif dans la réponse ticket (`waiting_reason` ou équivalent) pour que desktop et
+  mobile expliquent l'attente.
+- Tests : RDV à l'heure + file pleine, RDV en retard au-delà de la tolérance, RDV annulé.
+
+**Critères d'acceptation.**
+- Un ticket de RDV est appelé selon la règle documentée, jamais au hasard.
+- Un RDV annulé ne bloque pas la file.
+- La règle est la même côté desktop et mobile (contrat B-08).
+
+**Fichiers.** `app/models/ticket.py`, `app/services/ticket_service.py`, `app/services/booking_service.py`, `docs/`, tests.
+
+---
+
+### B-15 — Fermeture exceptionnelle d'un établissement · P1
+
+**Problème.** Scénario « un établissement ferme exceptionnellement » : seul l'interrupteur
+`branch.is_open` et les horaires hebdomadaires existent. Les tickets `WAITING` d'une agence fermée
+sont annulés à la maintenance (60 s) avec notification
+(`app/services/ticket_service.py:2629-2673`), mais : pas de calendrier de fermeture daté, les RDV du
+jour ne sont ni annulés ni notifiés, et les tickets `CALLED`/`SERVING` ne sont pas traités.
+
+**À faire.**
+- Ajouter une fermeture datée (table ou champ : date, motif, plage horaire) sur la branche.
+- À la fermeture : annuler ou décaler les RDV concernés et notifier chaque client ; remettre en
+  file ou clôturer proprement les `CALLED`/`SERVING`.
+- Refuser la création de ticket et de réservation sur une plage fermée (`409` explicite).
+- Journaliser l'action dans `audit_logs`.
+
+**Critères d'acceptation.**
+- Un client avec RDV le jour de la fermeture reçoit une notification et son créneau est libéré.
+- Aucun ticket `WAITING` ne reste bloqué sur une branche fermée.
+- Un ticket `SERVING` n'est pas perdu : il est clôturé avec un motif, pas supprimé.
+
+**Fichiers.** `app/models/branch.py`, `app/services/branch_service.py`, `app/services/ticket_service.py`, `app/services/booking_service.py`, `app/services/notification_service.py`, migration, tests.
+
+---
+
+### B-16 — No-show automatique des rendez-vous · P1
+
+**Problème.** Scénario « un client ne se présente pas » : sans RDV, le traitement est automatique
+(avertissement à 120 s, `ABSENT` à 180 s, 2 absences maximum, retour après 30 min ; tests
+`tests/test_queue_engine_features.py`, `tests/test_phase7_absence_recovery.py`). Avec RDV, l'absence
+est **manuelle** uniquement (`POST /bookings/{id}/mark-absent`) : un client absent reste « confirmé »
+indéfiniment et le créneau n'est jamais libéré tout seul.
+
+**À faire.**
+- Ajouter l'absence automatique des RDV : après l'heure du créneau plus une tolérance configurable,
+  passer le rendez-vous en `ABSENT`/`NO_SHOW`, libérer le créneau et notifier le client.
+- Compter les absences par client et appliquer la politique existante (mêmes limites que les tickets
+  sans RDV, ou politique documentée si elle diffère).
+- Exposer le délai de tolérance dans la configuration et dans le contrat.
+
+**Critères d'acceptation.**
+- Un RDV non honoré passe en no-show sans action manuelle, dans le délai configuré.
+- Le créneau redevient disponible.
+- Un test couvre le no-show et le cas « client arrive juste après la tolérance ».
+
+**Fichiers.** `app/services/booking_service.py`, `app/services/queue_scheduler.py`, `app/models/slot.py`, tests.
