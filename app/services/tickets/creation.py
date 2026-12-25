@@ -37,7 +37,6 @@ from app.models.user import User, UserRole
 from app.core.config import settings
 from app.schemas.ticket import CreateTicketRequest, TicketResponse
 from app.services.qape_data import EventRepository
-from app.services.qape_fencing import lock_for_creation_commit, lock_for_creation_commit_or_recovery
 from app.services.qape_idempotency import CANONICALIZATION_VERSION, payload_hash
 from app.services.qape_engine import Decision, DecisionCode
 from app.services.tickets.time_rules import BURUNDI_TZ, as_utc, is_branch_open_now
@@ -261,14 +260,14 @@ class TicketCreationMixin:
             # An EVAL acknowledgement may have been lost: the engine retried
             # the SAME reservation; unresolved outcomes require recovery.
             logger.error('QAPE Redis outcome unknown operation=%s', op_id, exc_info=True)
-            op = await lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
+            op = await _facade.lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
             op.transition(OperationState.RECOVERY_REQUIRED)
             op.decision_code = 'REDIS_OUTCOME_UNKNOWN'
             op.response_status = 503
             op.response_snapshot = {'code': 'RECOVERY_REQUIRED', 'operation_id': op_id}
             await self.db.commit()
             raise HTTPException(503, detail=op.response_snapshot) from exc
-        op = await lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
+        op = await _facade.lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
         if decision.code != DecisionCode.ALLOW:
             op.transition(OperationState.REVIEW_REQUIRED if decision.code == DecisionCode.REVIEW_REQUIRED
                           else OperationState.DENIED)
@@ -299,7 +298,7 @@ class TicketCreationMixin:
             # Preserve the first business refusal for replay. Compensation is
             # deferred until the worker fences all writers and verifies the DB.
             await self.db.rollback()
-            op = await lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
+            op = await _facade.lock_for_creation_commit_or_recovery(self.db, op_id, owner, epoch)
             if (op.state == OperationState.RECOVERY_REQUIRED.value and
                 op.decision_code == 'DAILY_QUOTA_REACHED' and
                 op.response_status == 429):
@@ -414,7 +413,7 @@ class TicketCreationMixin:
         )
         if qape_operation is not None:
             op_id, owner, epoch, policy_id = qape_operation
-            operation = await lock_for_creation_commit(self.db, operation_id=op_id,
+            operation = await _facade.lock_for_creation_commit(self.db, operation_id=op_id,
                 owner=owner, lease_generation=epoch)
             # Serialize quota decisions for this policy across concurrent users.
             policy_row = (await self.db.scalars(select(AbusePolicy).where(
