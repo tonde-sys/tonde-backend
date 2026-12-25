@@ -13,7 +13,7 @@ Contrat unifié :
 from datetime import date, datetime
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SLOT_STATUSES = {"available", "booked", "occupied", "closed"}
@@ -47,6 +47,60 @@ class SlotGenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _apply_step_minutes(self) -> "SlotGenerateRequest":
+        if self.step_minutes is not None:
+            self.duration_minutes = self.step_minutes
+        return self
+
+
+MAX_RANGE_DAYS = 31  # borne calendaire d'une génération multi-jours
+
+
+class SlotGridGenerateRequest(BaseModel):
+    """Génération multi-jours / jours ouvrables (Tâche « plage »).
+
+    Route dédiée `POST .../generate-range` : `SlotGenerateRequest` et
+    `POST .../generate` restent strictement inchangés pour le mobile.
+    Accepte comme le mono-jour unifié `service_id` (ou paramètre de requête),
+    `step_minutes` (alias web), `published` et `resource_id` (Tâche 1).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    service_id: str | None = Field(default=None, max_length=36)
+    date_from: date
+    date_to: date
+    start_time: str = Field(min_length=5, max_length=5)
+    end_time: str = Field(min_length=5, max_length=5)
+    duration_minutes: int = Field(default=30, ge=1, le=1440)
+    step_minutes: int | None = Field(default=None, ge=1, le=1440)
+    capacity: int = Field(default=1, ge=1, le=100)
+    resource_id: str | None = Field(default=None, max_length=36)
+    published: bool = True
+    # 0=lundi … 6=dimanche ; None/absent = tous les jours de la plage.
+    weekdays: list[StrictInt] | None = Field(default=None, max_length=7)
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _validate_hhmm_strict(cls, value: str) -> str:
+        # fullmatch : rejette aussi un éventuel '\n' final (contrairement à `$`).
+        if not _HHMM_RE.fullmatch(value):
+            raise ValueError("Format horaire invalide, utiliser HH:MM (00:00 à 23:59)")
+        return value
+
+    @field_validator("weekdays")
+    @classmethod
+    def _check_weekdays(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        # bool est un sous-type de int en Python : on l'exclut explicitement.
+        if not value or any(
+            not isinstance(d, int) or isinstance(d, bool) or not 0 <= d <= 6
+            for d in value
+        ):
+            raise ValueError("weekdays doit être une liste non vide d'entiers 0..6 (0=lundi)")
+        return sorted(set(value))
+
+    @model_validator(mode="after")
+    def _apply_step_minutes(self) -> "SlotGridGenerateRequest":
         if self.step_minutes is not None:
             self.duration_minutes = self.step_minutes
         return self
