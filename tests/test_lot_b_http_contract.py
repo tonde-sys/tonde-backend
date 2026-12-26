@@ -241,16 +241,46 @@ async def test_reservation_visiteur_confirmee_direct_idempotente_et_prefill(api,
     slot = await db_session.get(Slot, slot_id)
     assert slot.booked_count == 1
 
-    # 3. Sans `customer_name` ni `visitor_label` → pré-rempli depuis le profil utilisateur.
-    r3 = await api.post(url, json={}, headers=headers_c)
+    # 3. Règle §4.5 : un second RDV actif sur le MÊME service est refusé (409).
+    r_dup = await api.post(url, json={}, headers=headers_c)
+    assert r_dup.status_code == 409 and r_dup.json()["detail"]["code"] == "BOOKING_ALREADY_ACTIVE"
+
+    # Sans nom, le pré-remplissage depuis le profil fonctionne sur un AUTRE service.
+    service2 = await make_service(db_session, org.id, branch.id, prefix="B", name="Retrait")
+    r_gen2 = await api.post(
+        f"/api/v1/organizations/{org.id}/branches/{branch.id}/slots",
+        json={"service_id": service2.id, "date": tomorrow.isoformat(), "start_time": "11:00", "end_time": "11:30", "capacity": 2},
+        headers=auth(admin),
+    )
+    slot2_id = r_gen2.json()["data"]["id"]
+    url2 = f"/api/v1/organizations/{org.id}/agencies/{branch.id}/services/{service2.id}/slots/{slot2_id}/bookings"
+    r3 = await api.post(url2, json={}, headers=headers_c)
     assert r3.status_code == 201, r3.text
     assert r3.json()["data"]["customer_name"] == "Jeanne Niyonsaba"
 
     # 4. « Mes RDV » : route org historique + route cross-org `/bookings/mine`.
+    # Ajout d'un RDV dans une AUTRE institution pour vérifier le cross-org réel.
+    org2 = await make_org(db_session)
+    admin2 = await make_staff(db_session, org2.id, UserRole.ADMIN_ORG)
+    branch2 = await make_branch(db_session, org2.id)
+    service3 = await make_service(db_session, org2.id, branch2.id)
+    r_s3 = await api.post(
+        f"/api/v1/organizations/{org2.id}/branches/{branch2.id}/slots",
+        json={"service_id": service3.id, "date": tomorrow.isoformat(), "start_time": "10:00", "end_time": "10:30", "capacity": 1},
+        headers=auth(admin2),
+    )
+    s3_id = r_s3.json()["data"]["id"]
+    r_b3 = await api.post(
+        f"/api/v1/organizations/{org2.id}/branches/{branch2.id}/slots/{s3_id}/bookings",
+        json={"customer_name": "Jeanne N."},
+        headers=headers_c,
+    )
+    assert r_b3.status_code == 201
+
     r_mine_org = await api.get(f"/api/v1/organizations/{org.id}/bookings/mine", headers=headers_c)
     assert r_mine_org.status_code == 200 and len(r_mine_org.json()["data"]) == 2
     r_mine_all = await api.get("/api/v1/bookings/mine", headers=headers_c)
-    assert r_mine_all.status_code == 200 and len(r_mine_all.json()["data"]) == 2
+    assert r_mine_all.status_code == 200 and len(r_mine_all.json()["data"]) == 3
 
 
 @pytest.mark.asyncio

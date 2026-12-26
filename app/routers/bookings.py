@@ -27,7 +27,7 @@ from app.core.deps import get_current_user
 from app.models.branch import Branch, Service
 from app.models.slot import Booking, BookingStatus, Slot
 from app.models.user import User, UserRole
-from app.schemas.slot import BookingCreateRequest, CancelBookingRequest
+from app.schemas.slot import BookingCreateRequest, CancelBookingRequest, RescheduleBookingRequest
 from app.services.booking_notifications import notify_booking_created_if_confirmed, notify_booking_user
 from app.services.booking_service import BookingService
 from app.services.rdv_serializers import branch_timezone_name, serialize_booking, serialize_bookings, slot_local_bounds
@@ -255,10 +255,11 @@ async def _do_list_bookings(
     status_filter: str | None,
     date_filter: str | None,
     service_id: str | None,
+    origin_filter: str | None = None,
 ) -> dict:
     await _staff_rdv_check(db, user, org_id, branch_id, "view")
     bookings = await BookingService(db).list_bookings(
-        org_id, branch_id, status_filter, date_filter, service_id
+        org_id, branch_id, status_filter, date_filter, service_id, origin_filter=origin_filter
     )
     return {"success": True, "data": await serialize_bookings(db, bookings)}
 
@@ -270,10 +271,11 @@ async def list_bookings(
     status_filter: str | None = Query(default=None, alias="status"),
     date_filter: str | None = Query(default=None, alias="date"),
     service_id: str | None = Query(default=None),
+    origin_filter: str | None = Query(default=None, alias="origin"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    return await _do_list_bookings(db, current_user, org_id, branch_id, status_filter, date_filter, service_id)
+    return await _do_list_bookings(db, current_user, org_id, branch_id, status_filter, date_filter, service_id, origin_filter)
 
 
 @router.get("/organizations/{org_id}/agencies/{agency_id}/bookings", include_in_schema=False)
@@ -283,10 +285,11 @@ async def list_agency_bookings_alias(
     status_filter: str | None = Query(default=None, alias="status"),
     date_filter: str | None = Query(default=None, alias="date"),
     service_id: str | None = Query(default=None),
+    origin_filter: str | None = Query(default=None, alias="origin"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    return await _do_list_bookings(db, current_user, org_id, agency_id, status_filter, date_filter, service_id)
+    return await _do_list_bookings(db, current_user, org_id, agency_id, status_filter, date_filter, service_id, origin_filter)
 
 
 @router.get("/organizations/{org_id}/branches/{branch_id}/bookings/mine", summary="Mes réservations dans une agence")
@@ -425,6 +428,160 @@ async def remind_booking(
     db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user),
 ) -> dict:
     return await _staff_transition(db, current_user, org_id, branch_id, booking_id, "remind")
+
+
+# ── Reprogrammation légère et conversion en ticket sur place (Lot 2) ───────────
+
+async def _reschedule_or_convert_scope(
+    db: AsyncSession,
+    user: User,
+    org_id: str,
+    booking_id: str,
+    branch_id: str | None,
+) -> tuple[bool, str | None]:
+    """Détermine (staff_bypass, branch_id) en respectant le périmètre staff/branche."""
+    if branch_id is None:
+        existing = await db.scalar(
+            select(Booking.branch_id).where(Booking.id == booking_id, Booking.org_id == org_id)
+        )
+        if existing is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, {"code": "BOOKING_NOT_FOUND", "message": "Réservation introuvable"})
+        branch_id = existing
+    if user.role == UserRole.CLIENT:
+        return False, branch_id
+    # Staff : vérification branche + module `rdv` (403 sinon — pas de repli
+    # propriétaire automatique qui masquerait un refus RBAC sur un autre RDV).
+    try:
+        await _staff_rdv_check(db, user, org_id, branch_id, "write")
+        return True, branch_id
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            # Un staff qui agit sur SON propre RDV (booked en tant que client)
+            # peut encore le reprogrammer en tant que propriétaire.
+            own = await db.scalar(
+                select(Booking.id).where(Booking.id == booking_id, Booking.user_id == user.id, Booking.org_id == org_id)
+            )
+            if own is not None:
+                return False, branch_id
+        raise
+
+
+async def _do_reschedule(
+    db: AsyncSession,
+    user: User,
+    org_id: str,
+    booking_id: str,
+    branch_id: str | None,
+    body: RescheduleBookingRequest,
+) -> dict:
+    staff_bypass, scope_branch = await _reschedule_or_convert_scope(db, user, org_id, booking_id, branch_id)
+    booking = await BookingService(db).reschedule_booking(
+        org_id,
+        booking_id,
+        body.target_slot_id(),
+        user_id=user.id,
+        staff_bypass=staff_bypass,
+        branch_id=scope_branch,
+        reason=body.reason,
+        actor_role=user.role.value if user.role else None,
+    )
+    await notify_booking_user(
+        db, booking,
+        title="Rendez-vous reprogrammé",
+        body=f"Votre rendez-vous a été déplacé au {booking.date.isoformat()} à {booking.reference_code or ''}.",
+        event_type="booking_rescheduled",
+    )
+    return {"success": True, "data": await serialize_booking(db, booking), "message": "Rendez-vous reprogrammé"}
+
+
+@router.post("/organizations/{org_id}/branches/{branch_id}/bookings/{booking_id}/reschedule", summary="Reprogrammer un rendez-vous")
+async def reschedule_booking(
+    org_id: str,
+    branch_id: str,
+    booking_id: str,
+    body: RescheduleBookingRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_reschedule(db, current_user, org_id, booking_id, branch_id, body)
+
+
+@router.post("/organizations/{org_id}/bookings/{booking_id}/reschedule", include_in_schema=False)
+async def reschedule_booking_org_scope(
+    org_id: str,
+    booking_id: str,
+    body: RescheduleBookingRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_reschedule(db, current_user, org_id, booking_id, None, body)
+
+
+@router.post("/bookings/{booking_id}/reschedule", include_in_schema=False)
+async def reschedule_booking_root(
+    booking_id: str,
+    body: RescheduleBookingRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    org_id = await db.scalar(select(Booking.org_id).where(Booking.id == booking_id))
+    if org_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, {"code": "BOOKING_NOT_FOUND", "message": "Réservation introuvable"})
+    return await _do_reschedule(db, current_user, org_id, booking_id, None, body)
+
+
+async def _do_convert_ticket(
+    db: AsyncSession,
+    user: User,
+    org_id: str,
+    booking_id: str,
+    branch_id: str | None,
+) -> dict:
+    staff_bypass, scope_branch = await _reschedule_or_convert_scope(db, user, org_id, booking_id, branch_id)
+    booking, ticket = await BookingService(db).convert_to_ticket(
+        org_id,
+        booking_id,
+        user_id=user.id,
+        staff_bypass=staff_bypass,
+        branch_id=scope_branch,
+        actor_role=user.role.value if user.role else None,
+    )
+    data = await serialize_booking(db, booking)
+    data["ticket"] = ticket
+    return {"success": True, "data": data, "message": "Rendez-vous transformé en ticket"}
+
+
+@router.post("/organizations/{org_id}/branches/{branch_id}/bookings/{booking_id}/convert-ticket", summary="Transformer un RDV en ticket")
+async def convert_booking_to_ticket(
+    org_id: str,
+    branch_id: str,
+    booking_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_convert_ticket(db, current_user, org_id, booking_id, branch_id)
+
+
+@router.post("/organizations/{org_id}/bookings/{booking_id}/convert-ticket", include_in_schema=False)
+async def convert_booking_to_ticket_org_scope(
+    org_id: str,
+    booking_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_convert_ticket(db, current_user, org_id, booking_id, None)
+
+
+@router.post("/bookings/{booking_id}/convert-ticket", include_in_schema=False)
+async def convert_booking_to_ticket_root(
+    booking_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    org_id = await db.scalar(select(Booking.org_id).where(Booking.id == booking_id))
+    if org_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, {"code": "BOOKING_NOT_FOUND", "message": "Réservation introuvable"})
+    return await _do_convert_ticket(db, current_user, org_id, booking_id, None)
 
 
 # Alias `agencies` pour les actions staff (guide §7).
