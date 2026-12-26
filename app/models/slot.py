@@ -10,7 +10,7 @@ multi-tenant. Statuts en enum Python (SAEnum pour la colonne).
 import uuid
 from datetime import datetime, date, timezone
 
-from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index, UniqueConstraint
+from sqlalchemy import String, DateTime, Date, ForeignKey, Enum as SAEnum, Boolean, Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -71,6 +71,9 @@ class Slot(Base):
     capacity: Mapped[int] = mapped_column(default=1)
     booked_count: Mapped[int] = mapped_column(default=0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # B-06 / Tâche 1 : publié (visible par le visiteur) et ressource optionnelle.
+    published: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -89,6 +92,23 @@ class Booking(Base):
     __tablename__ = "bookings"
     __table_args__ = (
         Index("ix_bookings_org_branch_service_date", "org_id", "branch_id", "service_id", "date"),
+        Index("ix_bookings_expires_at", "expires_at"),
+        Index(
+            "uq_bookings_idempotency_user",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index(
+            "uq_bookings_reference_org",
+            "org_id",
+            "reference_code",
+            unique=True,
+            sqlite_where=text("reference_code IS NOT NULL"),
+            postgresql_where=text("reference_code IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -117,6 +137,17 @@ class Booking(Base):
         SAEnum(BookingStatus), default=BookingStatus.PENDING
     )
     notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Origine : "self_service" (app mobile) ou "staff_created" (agent, Tâche 5).
+    # Chaîne simple plutôt qu'un ENUM PostgreSQL pour éviter les types figés.
+    origin: Mapped[str] = mapped_column(String(20), default="self_service", server_default="self_service")
+    reference_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    linked_ticket_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

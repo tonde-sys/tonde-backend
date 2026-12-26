@@ -60,6 +60,8 @@ class ServiceService:
             eta_outlier_min_samples=data.eta_outlier_min_samples,
             eta_outlier_mad_multiplier=data.eta_outlier_mad_multiplier,
             is_active=data.is_active,
+            requirements=data.requirements,
+            booking_requires_confirmation=data.booking_requires_confirmation,
         )
         self.db.add(service)
         await self.db.commit()
@@ -187,6 +189,8 @@ class ServiceService:
             )
 
         for field, value in changes.items():
+            if field == "booking_requires_confirmation" and value is None:
+                continue
             setattr(service, field, value)
 
         # L'administrateur garde la main sur la durée de référence : quand il la
@@ -342,5 +346,7 @@ class ServiceService:
             "eta_outlier_min_samples": service.eta_outlier_min_samples,
             "eta_outlier_mad_multiplier": service.eta_outlier_mad_multiplier,
             "is_active": service.is_active,
+            "requirements": service.requirements,
+            "booking_requires_confirmation": service.booking_requires_confirmation,
             "created_at": service.created_at.isoformat() if service.created_at else None,
         }

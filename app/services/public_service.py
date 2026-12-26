@@ -258,6 +258,8 @@ class PublicQueueService:
                 "description": service.description,
                 "ticket_prefix": service.ticket_prefix,
                 "avg_duration_minutes": service.avg_duration_minutes,
+                "requirements": service.requirements,
+                "booking_requires_confirmation": service.booking_requires_confirmation,
                 "is_active": service.is_active,
                 # Conservé tel quel : cette route remplace `ServiceService.list`,
                 # qui exposait déjà `created_at`. Le retirer casserait un

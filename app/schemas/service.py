@@ -25,6 +25,8 @@ class CreateServiceRequest(BaseModel):
     eta_outlier_min_samples: int = Field(default=10, ge=3, le=1000)
     eta_outlier_mad_multiplier: float = Field(default=3.0, gt=0, le=10)
     is_active: bool = True
+    requirements: str | None = Field(default=None, max_length=1000)
+    booking_requires_confirmation: bool = False
 
     @field_validator("name")
     @classmethod
@@ -59,6 +61,8 @@ class UpdateServiceRequest(BaseModel):
     eta_outlier_min_samples: int | None = Field(default=None, ge=3, le=1000)
     eta_outlier_mad_multiplier: float | None = Field(default=None, gt=0, le=10)
     is_active: bool | None = None
+    requirements: str | None = Field(default=None, max_length=1000)
+    booking_requires_confirmation: bool | None = None
 
     @field_validator("name")
     @classmethod
@@ -87,4 +91,6 @@ class ServiceResponse(BaseModel):
     eta_outlier_min_samples: int = 10
     eta_outlier_mad_multiplier: float = 3.0
     is_active: bool
+    requirements: str | None = None
+    booking_requires_confirmation: bool = False
     created_at: datetime | None

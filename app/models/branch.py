@@ -79,6 +79,8 @@ class Branch(Base):
     reminder_interval_minutes: Mapped[int] = mapped_column(Integer, default=10)
     # Langues supportées par cette branch (JSON array) — ex: ["fr", "en"]
     supported_languages: Mapped[list | None] = mapped_column(JSON, nullable=True, default=lambda: ["fr"])
+    # Fuseau IANA de l'agence (ex. Africa/Bujumbura). Si NULL : déduit du pays.
+    timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # ── Statut ────────────────────────────────────────────────
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -147,6 +149,10 @@ class Service(Base):
     eta_min_counter_samples: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
     eta_outlier_min_samples: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
     eta_outlier_mad_multiplier: Mapped[float] = mapped_column(Float, default=3.0, server_default="3.0")
+    # Prérequis RDV affichés avant de choisir l'heure (pièces à apporter…).
+    requirements: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Si True : réservation visiteur en attente de validation staff (TTL) au lieu d'être confirmée directement.
+    booking_requires_confirmation: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 

@@ -30,6 +30,7 @@ class CreateBranchRequest(BaseModel):
     logo_url: str | None = None
     max_daily_tickets: int = 500
     avg_service_minutes: int = 5
+    timezone: str | None = None
 
     @field_validator("slug")
     @classmethod
@@ -71,6 +72,7 @@ class UpdateBranchRequest(BaseModel):
     avg_service_minutes: int | None = None
     is_active: bool | None = None
     is_open: bool | None = None
+    timezone: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -113,6 +115,7 @@ class BranchResponse(BaseModel):
     avg_service_minutes: int
     is_active: bool
     is_open: bool
+    timezone: str | None = None
     created_at: datetime
     updated_at: datetime
 

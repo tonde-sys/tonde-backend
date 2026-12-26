@@ -1,22 +1,55 @@
 """
 Schémas Pydantic v2 — Lot B : slots (créneaux) et bookings (réservations).
+
+Contrat unifié :
+- le dashboard (tonde-web) envoie `service_id` et `step_minutes` dans le corps
+  de génération ; le mobile historique envoie `duration_minutes` (ou rien → 30 min) ;
+- les statuts de créneau exposés sont ceux du web (`available`, `booked`,
+  `occupied`, `closed`) — l'alias historique `open` en entrée est accepté et
+  normalisé en `available` ;
+- la création d'une réservation accepte `customer_name` (web) ou
+  `visitor_label` (mobile) ; à défaut le service pré-remplit depuis le profil.
 """
 from datetime import date, datetime
+import re
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_SLOT_STATUSES = {"available", "booked", "occupied", "closed"}
+
+
+def _check_hhmm(value: str | None) -> str | None:
+    if value is not None and not _HHMM_RE.match(value):
+        raise ValueError("Format horaire invalide, utiliser HH:MM")
+    return value
 
 
 # ── Slot ────────────────────────────────────────────────────────────────────
 
 class SlotGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # Optionnel dans le corps pour les routes où le service est dans le chemin.
+    service_id: str | None = Field(default=None, max_length=36)
     date: date
     start_time: str = Field(min_length=5, max_length=5)   # "09:00"
     end_time: str = Field(min_length=5, max_length=5)     # "09:30"
     # Durée d'un créneau. 30 par défaut : le mobile envoie 09:00→09:30 sans
     # ce champ et doit continuer à recevoir exactement un créneau.
     duration_minutes: int = Field(default=30, ge=1, le=1440)
+    # Alias envoyé par tonde-web : prioritaire sur duration_minutes s'il est fourni.
+    step_minutes: int | None = Field(default=None, ge=1, le=1440)
     capacity: int = Field(default=1, ge=1, le=100)
+    resource_id: str | None = Field(default=None, max_length=36)
+    published: bool = True
+
+    _validate_times = field_validator("start_time", "end_time")(_check_hhmm)
+
+    @model_validator(mode="after")
+    def _apply_step_minutes(self) -> "SlotGenerateRequest":
+        if self.step_minutes is not None:
+            self.duration_minutes = self.step_minutes
+        return self
 
 
 class SlotUpdateRequest(BaseModel):
@@ -25,6 +58,21 @@ class SlotUpdateRequest(BaseModel):
     end_time: str | None = Field(default=None, min_length=5, max_length=5)
     capacity: int | None = Field(default=None, ge=1, le=100)
     is_active: bool | None = None
+    status: str | None = None
+    published: bool | None = None
+    resource_id: str | None = Field(default=None, max_length=36)
+
+    _validate_times = field_validator("start_time", "end_time")(_check_hhmm)
+
+    @field_validator("status")
+    @classmethod
+    def _validate_status(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = "available" if value == "open" else value
+        if normalized not in _SLOT_STATUSES:
+            raise ValueError("Statut de créneau invalide")
+        return normalized
 
 
 class SlotResponse(BaseModel):
@@ -46,10 +94,38 @@ class SlotResponse(BaseModel):
 
 class BookingCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    customer_name: str = Field(min_length=1, max_length=200)
-    customer_phone: str | None = None
-    customer_email: str | None = None
+    # Optionnel : pré-rempli depuis `visitor_label` puis depuis le profil User.
+    customer_name: str | None = Field(default=None, max_length=200)
+    visitor_label: str | None = Field(default=None, max_length=200)
+    customer_phone: str | None = Field(default=None, max_length=20)
+    customer_email: str | None = Field(default=None, max_length=255)
     notes: str | None = Field(default=None, max_length=500)
+    # Optionnel : le service réel est déduit du créneau ; si fourni, vérifié.
+    service_id: str | None = Field(default=None, max_length=36)
+    # Utilisé uniquement pour `staff_created` (compte lié connu, sinon null).
+    user_id: str | None = Field(default=None, max_length=36)
+    # Clé d'idempotence métier (équivalent de `Idempotency-Key` en en-tête).
+    client_action_id: str | None = Field(default=None, max_length=64)
+    # Réservé au staff : `self_service` ou `staff_created` (forcé côté routeur).
+    origin: str | None = Field(default=None, max_length=20)
+
+    @field_validator("customer_name", "visitor_label")
+    @classmethod
+    def _strip_non_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Le nom du visiteur ne peut pas être vide")
+        return stripped[:200]
+
+    def effective_customer_name(self) -> str | None:
+        return self.customer_name or self.visitor_label
+
+
+class CancelBookingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str | None = Field(default=None, max_length=200)
 
 
 class BookingResponse(BaseModel):

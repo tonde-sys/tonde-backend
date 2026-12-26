@@ -1,19 +1,35 @@
 """
 Service Bookings — Logique métier des réservations (Lot B).
 
-Création, annulation, actions (confirmer, absent, rappel), listing.
+Création atomique avec idempotence et code de référence, annulation en une seule
+transaction, transitions staff, rappels et maintenance idempotente (expiration
+des `pending` à TTL, rappels avant le rendez-vous, absences automatiques).
+
 Pattern : Router → Service → Model. Isolation multi-tenant par org_id.
 """
+import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.slot import Slot, SlotStatus
-from app.models.slot import Booking, BookingStatus, ACTIVE_BOOKING_STATUSES
+from app.models.audit_log import AuditAction
+from app.models.branch import Branch
+from app.models.slot import Slot, SlotStatus, Booking, BookingStatus, ACTIVE_BOOKING_STATUSES
+from app.models.user import User
 from app.schemas.slot import BookingCreateRequest
+from app.services.audit_service import AuditService
+from app.services.rdv_serializers import branch_timezone_name, slot_local_bounds
+
+PENDING_TTL_MINUTES = 15
+MAX_IDEMPOTENCY_KEY_LENGTH = 64
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class BookingService:
@@ -21,65 +37,144 @@ class BookingService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
+    async def _new_reference_code(self, org_id: str) -> str:
+        for _ in range(5):
+            candidate = f"RDV-{secrets.token_hex(4).upper()}"  # 12 caractères
+            clash = await self.db.scalar(
+                select(Booking.id).where(
+                    Booking.org_id == org_id,
+                    Booking.reference_code == candidate,
+                )
+            )
+            if clash is None:
+                return candidate
+        # Repli quasi certain d'être unique (suffixe UUID complet tronqué à 15).
+        return f"R-{uuid.uuid4().hex[:14].upper()}"[:16]
+
     async def create_booking(
         self,
         org_id: str,
         branch_id: str,
-        service_id: str,
+        service_id: str | None,
         slot_id: str,
         user_id: str | None,
         data: BookingCreateRequest,
+        *,
+        idempotency_key: str | None = None,
+        origin: str | None = None,
+        status_override: BookingStatus | str | None = None,
+        skip_published_check: bool = False,
+        actor_role: str | None = None,
     ) -> Booking:
+        """Réserve atomiquement une place sur un créneau.
+
+        Garanties :
+        - `branch_id` et `service_id` du RDV proviennent TOUJOURS du créneau lu
+          en base (un `service_id` fourni mais différent → 404, jamais de RDV
+          étiqueté à une autre agence) ;
+        - incrément de `booked_count` par `UPDATE ... WHERE booked_count < capacity`
+          (sûr en concurrence sur PostgreSQL comme SQLite, sans `FOR UPDATE`) ;
+        - `idempotency_key` (ou `client_action_id`) : un rejeu avec la même clé
+          par le même utilisateur renvoie la réservation existante sans
+          consommer de nouvelle place (Tâche 6) ;
+        - un seul commit pour booking + créneau + audit.
+        """
+        from app.core.access import assert_module_enabled_for_org
+
+        origin_value = origin or data.origin or "self_service"
+        if origin_value not in ("self_service", "staff_created"):
+            origin_value = "self_service"
+        await assert_module_enabled_for_org(self.db, org_id, "rdv")
+        if origin_value == "self_service":
+            await assert_module_enabled_for_org(self.db, org_id, "slots")
+        key = (idempotency_key or data.client_action_id or "").strip()[:MAX_IDEMPOTENCY_KEY_LENGTH] or None
+
+        if key and user_id is not None:
+            existing = await self.db.scalar(
+                select(Booking).where(
+                    Booking.org_id == org_id,
+                    Booking.user_id == user_id,
+                    Booking.idempotency_key == key,
+                )
+            )
+            if existing is not None:
+                return existing
+
         slot = await self.db.scalar(
             select(Slot).where(Slot.id == slot_id, Slot.org_id == org_id)
         )
-        if slot is None or slot.branch_id != branch_id or slot.service_id != service_id:
-            # On dérive branch/service du créneau : accepter des valeurs venues
-            # du client permettrait d'étiqueter un RDV d'une autre agence et
-            # de fausser les statistiques périmétrées par branch/service.
+        if slot is None or slot.branch_id != branch_id or (
+            service_id is not None and slot.service_id != service_id
+        ):
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND,
                 {"code": "SLOT_NOT_FOUND", "message": "Créneau introuvable"},
             )
-        # Mise à jour CONDITIONNELLE : on ne fait pas confiance au `slot` lu
-        # plus haut (une autre requête peut avoir réservé entre-temps). Le
-        # WHERE + rowcount sérialise l'accès sur SQLite comme sur PostgreSQL,
-        # sans verrou FOR UPDATE (qui n'existe pas sur SQLite).
+
+        resolved_service_id = slot.service_id
+        resolved_status: BookingStatus = BookingStatus.PENDING
+        if status_override is not None:
+            resolved_status = (
+                status_override if isinstance(status_override, BookingStatus)
+                else BookingStatus(status_override)
+            )
+
+        customer_name = data.effective_customer_name()
+        customer_phone = data.customer_phone
+        customer_email = data.customer_email
+        user_obj = await self.db.get(User, user_id) if user_id else None
+        if customer_name is None and user_obj is not None:
+            customer_name = (user_obj.name or user_obj.phone or "").strip() or None
+        if customer_phone is None and user_obj is not None:
+            customer_phone = user_obj.phone
+        if customer_email is None and user_obj is not None:
+            customer_email = user_obj.email
+        if not customer_name:
+            customer_name = "Visiteur"
+
+        update_conditions = [
+            Slot.id == slot_id,
+            Slot.org_id == org_id,
+            Slot.booked_count < Slot.capacity,
+            Slot.is_active.is_(True),
+            Slot.status.in_([SlotStatus.AVAILABLE, SlotStatus.BOOKED]),
+        ]
+        if origin_value == "self_service" and not skip_published_check:
+            update_conditions.append(Slot.published.is_(True))
+
         result = await self.db.execute(
             update(Slot)
-            .where(
-                Slot.id == slot_id,
-                Slot.org_id == org_id,
-                Slot.booked_count < Slot.capacity,
-                Slot.is_active.is_(True),
-            )
-            .values(booked_count=Slot.booked_count + 1)
+            .where(*update_conditions)
+            .values(booked_count=Slot.booked_count + 1, updated_at=_now())
         )
         if result.rowcount != 1:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                {"code": "SLOT_FULL", "message": "Créneau complet"},
+                {"code": "SLOT_FULL", "message": "Créneau complet ou indisponible"},
             )
 
         booking = Booking(
             id=str(uuid.uuid4()),
             org_id=org_id,
-            branch_id=branch_id,
-            service_id=service_id,
+            branch_id=slot.branch_id,
+            service_id=resolved_service_id,
             slot_id=slot_id,
             date=slot.date,
             user_id=user_id,
-            customer_name=data.customer_name,
-            customer_phone=data.customer_phone,
-            customer_email=data.customer_email,
+            customer_name=customer_name,
+            customer_phone=customer_phone,
+            customer_email=customer_email,
             notes=data.notes,
-            status=BookingStatus.PENDING,
+            status=resolved_status,
+            origin=origin_value,
+            reference_code=await self._new_reference_code(org_id),
+            idempotency_key=key,
+            expires_at=(
+                _now() + timedelta(minutes=PENDING_TTL_MINUTES)
+                if resolved_status == BookingStatus.PENDING else None
+            ),
         )
         self.db.add(booking)
-        # On ne pose BOOKED qu'à saturation : avec une capacité > 1, un
-        # créneau partiellement réservé doit rester disponible.
-        # On pose BOOKED via une UPDATE conditionnelle, sans relire l'objet :
-        # une relecture pourrait être périmée (cf. test de concurrence).
         await self.db.execute(
             update(Slot)
             .where(
@@ -89,7 +184,38 @@ class BookingService:
             )
             .values(status=SlotStatus.BOOKED)
         )
-        await self.db.commit()
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=AuditAction.BOOKING_CREATED,
+            actor_id=user_id,
+            actor_role=actor_role,
+            target_type="booking",
+            target_id=booking.id,
+            extra={
+                "branch_id": booking.branch_id,
+                "service_id": booking.service_id,
+                "slot_id": slot_id,
+                "origin": origin_value,
+                "status": resolved_status.value,
+                "idempotency_key": key,
+            },
+            commit=False,
+        )
+        try:
+            await self.db.commit()
+        except IntegrityError:
+            await self.db.rollback()
+            if key and user_id is not None:
+                replay = await self.db.scalar(
+                    select(Booking).where(
+                        Booking.org_id == org_id,
+                        Booking.user_id == user_id,
+                        Booking.idempotency_key == key,
+                    )
+                )
+                if replay is not None:
+                    return replay
+            raise
         await self.db.refresh(booking)
         return booking
 
@@ -107,13 +233,10 @@ class BookingService:
 
         On répond 404 dans les deux cas (ID inexistant OU RDV d'un autre
         client) : un 403 confirmerait l'existence du RDV et permettrait
-        d'énumérer lesidentifiants des clients.
+        d'énumérer les identifiants des clients.
         """
         query = select(Booking).where(Booking.id == booking_id, Booking.org_id == org_id)
         if branch_id is not None:
-            # Le périmètre branch est vérifié ici, pas seulement dans le router :
-            # sinon un SUPERVISOR pourrait lire un RDV d'une autre agence de
-            # sa propre organisation en changeant le branch_id de l'URL.
             query = query.where(Booking.branch_id == branch_id)
         booking = await self.db.scalar(query)
         if booking is None or (
@@ -133,27 +256,45 @@ class BookingService:
         status_filter: str | None = None,
         date_filter: str | None = None,
         service_id: str | None = None,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[Booking]:
         conditions = [Booking.org_id == org_id]
         if branch_id:
             conditions.append(Booking.branch_id == branch_id)
-        if status_filter:
+        if status_filter and status_filter != "all":
             conditions.append(Booking.status == status_filter)
         if date_filter:
-            conditions.append(Booking.created_at >= date_filter)
+            # Filtre sur la DATE DU RENDEZ-VOUS (ce que le dashboard et le staff
+            # entendent par `date=`), et non `created_at`.
+            try:
+                conditions.append(Booking.date == date.fromisoformat(date_filter[:10]))
+            except ValueError:
+                conditions.append(Booking.created_at >= date_filter)
+        if start_date:
+            try:
+                conditions.append(Booking.date >= date.fromisoformat(start_date[:10]))
+            except ValueError:
+                pass
+        if end_date:
+            try:
+                conditions.append(Booking.date <= date.fromisoformat(end_date[:10]))
+            except ValueError:
+                pass
         if service_id:
             conditions.append(Booking.service_id == service_id)
         rows = await self.db.scalars(
-            select(Booking).where(*conditions).order_by(Booking.created_at.desc())
+            select(Booking).where(*conditions).order_by(Booking.date.desc(), Booking.created_at.desc())
         )
         return list(rows)
 
-    async def list_my_bookings(self, org_id: str, user_id: str) -> list[Booking]:
+    async def list_my_bookings(self, org_id: str | None, user_id: str) -> list[Booking]:
+        conditions = [Booking.user_id == user_id]
+        if org_id:
+            conditions.append(Booking.org_id == org_id)
         rows = await self.db.scalars(
-            select(Booking).where(
-                Booking.org_id == org_id,
-                Booking.user_id == user_id,
-            ).order_by(Booking.created_at.desc())
+            select(Booking).where(*conditions).order_by(Booking.date.desc(), Booking.created_at.desc())
         )
         return list(rows)
 
@@ -166,6 +307,9 @@ class BookingService:
         staff_bypass: bool = False,
         branch_id: str | None = None,
         internal: bool = False,
+        reason: str | None = None,
+        cancelled_by: str | None = None,
+        actor_role: str | None = None,
     ) -> Booking:
         # Fail-closed : un appelant qui omet user_id et staff_bypass n'obtient
         # pas un accès implicite. Les tâches internes passent `internal=True`
@@ -183,16 +327,37 @@ class BookingService:
                 status.HTTP_409_CONFLICT,
                 {"code": "BOOKING_NOT_CANCELLABLE", "message": "Réservation déjà terminée"},
             )
+        now = _now()
         booking.status = BookingStatus.CANCELLED
-        booking.updated_at = datetime.now(timezone.utc)
+        booking.cancelled_at = now
+        booking.cancel_reason = (reason or "cancelled_by_user")[:100]
+        booking.cancelled_by = cancelled_by or user_id
+        booking.updated_at = now
         await self._release_slot(booking.slot_id)
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=AuditAction.BOOKING_CANCELLED,
+            actor_id=cancelled_by or user_id,
+            actor_role=actor_role,
+            target_type="booking",
+            target_id=booking.id,
+            extra={"reason": booking.cancel_reason, "slot_id": booking.slot_id},
+            commit=False,
+        )
+        # Un SEUL commit pour le statut, la libération du créneau et l'audit.
         await self.db.commit()
         await self.db.refresh(booking)
         return booking
 
     async def _transition(
-        self, org_id: str, booking_id: str, new_status: BookingStatus,
+        self,
+        org_id: str,
+        booking_id: str,
+        new_status: BookingStatus,
         branch_id: str | None = None,
+        *,
+        actor_id: str | None = None,
+        actor_role: str | None = None,
     ) -> Booking:
         booking = await self.get_booking(
             org_id, booking_id, internal=True, branch_id=branch_id
@@ -202,22 +367,246 @@ class BookingService:
                 status.HTTP_409_CONFLICT,
                 {"code": "BOOKING_NOT_CANCELLABLE", "message": "Réservation déjà terminée"},
             )
+        now = _now()
         booking.status = new_status
-        booking.updated_at = datetime.now(timezone.utc)
+        booking.updated_at = now
+        if new_status == BookingStatus.CONFIRMED:
+            booking.expires_at = None
         if new_status in (BookingStatus.COMPLETED, BookingStatus.ABSENT):
             await self._release_slot(booking.slot_id)
+        action = AuditAction.BOOKING_CONFIRMED if new_status == BookingStatus.CONFIRMED else AuditAction.BOOKING_STATUS_CHANGED
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=action,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            target_type="booking",
+            target_id=booking.id,
+            extra={"status": new_status.value, "slot_id": booking.slot_id},
+            commit=False,
+        )
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return booking
+
+    async def remind_booking(
+        self,
+        org_id: str,
+        booking_id: str,
+        *,
+        branch_id: str | None = None,
+        actor_id: str | None = None,
+    ) -> Booking:
+        booking = await self.get_booking(org_id, booking_id, internal=True, branch_id=branch_id)
+        if booking.status not in ACTIVE_BOOKING_STATUSES:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "BOOKING_NOT_ACTIVE", "message": "Réservation terminée : rappel impossible"},
+            )
+        booking.reminder_sent_at = _now()
+        booking.updated_at = _now()
         await self.db.commit()
         await self.db.refresh(booking)
         return booking
 
     async def _release_slot(self, slot_id: str) -> None:
-        slot = await self.db.scalar(select(Slot).where(Slot.id == slot_id))
-        if slot is None:
-            return
-        if slot.booked_count > 0:
-            slot.booked_count -= 1
-        if slot.booked_count == 0:
-            slot.status = SlotStatus.AVAILABLE
-        # Pas de commit ici : cancel_booking et _transition commitent déjà.
-        # Deux commits séparés pourraient laisser le booking annulé mais le
-        # compteur du créneau inchangé si le second échoue.
+        """Rend une place de façon atomique, SANS commit (l'appelant commit)."""
+        now = _now()
+        await self.db.execute(
+            update(Slot)
+            .where(Slot.id == slot_id, Slot.booked_count > 0)
+            .values(booked_count=Slot.booked_count - 1, updated_at=now)
+        )
+        await self.db.execute(
+            update(Slot)
+            .where(
+                Slot.id == slot_id,
+                Slot.booked_count < Slot.capacity,
+                Slot.status == SlotStatus.BOOKED,
+            )
+            .values(status=SlotStatus.AVAILABLE, updated_at=now)
+        )
+
+    # ── Maintenance planifiée (Tâche 6 : rappels/absences fiables et idempotents) ──
+
+    async def expire_due_pending(self, now: datetime | None = None, limit: int = 200) -> list[Booking]:
+        """Fait expirer les réservations `pending` dont le TTL est écoulé.
+
+        Revendication par `UPDATE ... WHERE status = PENDING` + `rowcount` :
+        plusieurs instances du serveur peuvent l'exécuter sans jamais traiter
+        deux fois la même réservation. Passe par `cancelled` avec la raison
+        `pending_expired` (machine à états du guide §3) et libère le créneau.
+        """
+        now = now or _now()
+        candidates = list((await self.db.scalars(
+            select(Booking.id).where(
+                Booking.status == BookingStatus.PENDING,
+                Booking.expires_at.is_not(None),
+                Booking.expires_at <= now,
+            ).limit(limit)
+        )).all())
+
+        expired: list[Booking] = []
+        for booking_id in candidates:
+            try:
+                result = await self.db.execute(
+                    update(Booking)
+                    .where(Booking.id == booking_id, Booking.status == BookingStatus.PENDING)
+                    .values(
+                        status=BookingStatus.CANCELLED,
+                        cancelled_at=now,
+                        cancel_reason="pending_expired",
+                        updated_at=now,
+                    )
+                )
+                if result.rowcount != 1:
+                    continue
+                booking = await self.db.get(Booking, booking_id)
+                if booking is None:
+                    continue
+                await self._release_slot(booking.slot_id)
+                await AuditService(self.db).log(
+                    org_id=booking.org_id,
+                    action=AuditAction.BOOKING_EXPIRED,
+                    target_type="booking",
+                    target_id=booking.id,
+                    extra={"cancel_reason": "pending_expired"},
+                    commit=False,
+                )
+                await self.db.commit()
+                expired.append(booking)
+            except Exception:
+                await self.db.rollback()
+        return expired
+
+    async def send_due_reminders(
+        self,
+        now: datetime | None = None,
+        window_minutes: int = 120,
+        limit: int = 200,
+    ) -> list[Booking]:
+        """Envoie une fois les rappels des RDV confirmés qui commencent bientôt.
+
+        Fenêtre : créneaux débutant entre `now + 5 min` et `now + window_minutes`
+        (le plancher de 5 min évite de rappeler un RDV déjà en train de passer).
+        La revendication pose `reminder_sent_at` par `UPDATE ... WHERE
+        reminder_sent_at IS NULL` AVANT tout envoi : deux instances ne peuvent
+        pas envoyer le même rappel deux fois.
+        """
+        now = now or _now()
+        horizon = now + timedelta(minutes=window_minutes)
+        floor = now + timedelta(minutes=5)
+        candidates = list((await self.db.scalars(
+            select(Booking).where(
+                Booking.status == BookingStatus.CONFIRMED,
+                Booking.reminder_sent_at.is_(None),
+                Booking.date >= now.date(),
+                Booking.date <= horizon.date(),
+            ).limit(limit * 4)
+        )).all())
+        slots = {
+            s.id: s
+            for s in (await self.db.scalars(
+                select(Slot).where(Slot.id.in_({b.slot_id for b in candidates}))
+            )).all()
+        } if candidates else {}
+        branches = {
+            b.id: b
+            for b in (await self.db.scalars(
+                select(Branch).where(Branch.id.in_({b.branch_id for b in candidates}))
+            )).all()
+        } if candidates else {}
+
+        due_ids: list[str] = []
+        for b in candidates:
+            slot = slots.get(b.slot_id)
+            if slot is None:
+                continue
+            start_at, _ = slot_local_bounds(slot, branch_timezone_name(branches.get(b.branch_id)))
+            if floor <= start_at <= horizon:
+                due_ids.append(b.id)
+            if len(due_ids) >= limit:
+                break
+
+        claimed: list[Booking] = []
+        for booking_id in due_ids:
+            result = await self.db.execute(
+                update(Booking)
+                .where(Booking.id == booking_id, Booking.reminder_sent_at.is_(None))
+                .values(reminder_sent_at=now, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            await self.db.commit()
+            if result.rowcount == 1:
+                booking = await self.db.get(Booking, booking_id)
+                if booking is not None:
+                    await self.db.refresh(booking)
+                    claimed.append(booking)
+        return claimed
+
+    async def mark_due_absent(
+        self,
+        now: datetime | None = None,
+        grace_minutes: int = 30,
+        limit: int = 200,
+    ) -> list[Booking]:
+        """Passe en `absent` les RDV confirmés dont l'heure prévue + grâce est dépassée."""
+        now = now or _now()
+        candidates = list((await self.db.scalars(
+            select(Booking).where(
+                Booking.status == BookingStatus.CONFIRMED,
+                Booking.date >= (now - timedelta(days=2)).date(),
+                Booking.date <= now.date(),
+            ).limit(limit * 4)
+        )).all())
+        slots = {
+            s.id: s
+            for s in (await self.db.scalars(
+                select(Slot).where(Slot.id.in_({b.slot_id for b in candidates}))
+            )).all()
+        } if candidates else {}
+        branches = {
+            b.id: b
+            for b in (await self.db.scalars(
+                select(Branch).where(Branch.id.in_({b.branch_id for b in candidates}))
+            )).all()
+        } if candidates else {}
+
+        due_ids: list[str] = []
+        for b in candidates:
+            slot = slots.get(b.slot_id)
+            if slot is None:
+                continue
+            start_at, _ = slot_local_bounds(slot, branch_timezone_name(branches.get(b.branch_id)))
+            if start_at + timedelta(minutes=grace_minutes) <= now:
+                due_ids.append(b.id)
+            if len(due_ids) >= limit:
+                break
+
+        marked: list[Booking] = []
+        for booking_id in due_ids:
+            try:
+                result = await self.db.execute(
+                    update(Booking)
+                    .where(Booking.id == booking_id, Booking.status == BookingStatus.CONFIRMED)
+                    .values(status=BookingStatus.ABSENT, updated_at=now)
+                )
+                if result.rowcount != 1:
+                    continue
+                booking = await self.db.get(Booking, booking_id)
+                if booking is None:
+                    continue
+                await self._release_slot(booking.slot_id)
+                await AuditService(self.db).log(
+                    org_id=booking.org_id,
+                    action=AuditAction.BOOKING_STATUS_CHANGED,
+                    target_type="booking",
+                    target_id=booking.id,
+                    extra={"status": "absent", "reason": "auto_absent_timeout"},
+                    commit=False,
+                )
+                await self.db.commit()
+                marked.append(booking)
+            except Exception:
+                await self.db.rollback()
+        return marked

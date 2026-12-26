@@ -239,19 +239,22 @@ app.include_router(
     prefix="/api/v1/organizations/{org_id}/employees",
     tags=["👥 Employees"],
 )
+# Routers Lot B montés à `/api/v1` avec chemins complets internes : les anciens
+# mounts à `…/branches/{branch_id}` associés à des routes internes `""` collisionnaient
+# avec `branches.router` et ne publiaient ni `/slots` ni `/bookings` ni `/rdv/stats`.
 app.include_router(
     slots.router,
-    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    prefix="/api/v1",
     tags=["📅 Créneaux (lot B)"],
 )
 app.include_router(
     bookings.router,
-    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    prefix="/api/v1",
     tags=["📅 Réservations (lot B)"],
 )
 app.include_router(
     rdv.router,
-    prefix="/api/v1/organizations/{org_id}/branches/{branch_id}",
+    prefix="/api/v1",
     tags=["📈 Stats RDV (lot B)"],
 )
 app.include_router(
