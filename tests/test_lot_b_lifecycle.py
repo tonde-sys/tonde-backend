@@ -9,6 +9,9 @@ contact minimale sans compte), et transformation en ticket de file active via
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from app.services.rdv_serializers import branch_timezone_name
 
 import pytest
 from sqlalchemy import event, func, select
@@ -225,7 +228,10 @@ async def test_staff_created_origin_contact_controle_et_spoofing_refuse(api, db_
 async def test_convert_rdv_du_jour_en_ticket_idempotent(api, db_session):
     org, branch, service, admin = await _setup(db_session)
     client_user = await make_user(db_session)
-    today = date.today()
+    # Le métier compare à « aujourd'hui » dans le fuseau de l'agence (Tâche 6) :
+    # calculer la date en UTC/fuseau machine casse le test entre 22h et 23h59 UTC
+    # sur un runner UTC quand l'agence est à UTC+2 (Bujumbura).
+    today = datetime.now(ZoneInfo(branch_timezone_name(branch))).date()
 
     # Créneau du jour (créé directement en base pour ne pas dépendre de l'heure du test).
     slot_today = Slot(
