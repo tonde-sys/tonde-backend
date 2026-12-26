@@ -323,7 +323,8 @@ def test_la_migration_025_suit_la_024_et_garde_une_seule_tete():
     heads = script.get_heads()
     assert len(heads) == 1, f"têtes multiples : {heads}"
     # Toute nouvelle migration s'enchaîne et met à jour cette tête unique.
-    assert heads[0] == "031_lot_b_contract_fields"
+    assert heads[0] == "032_slot_alerts"
+    assert script.get_revision("032_slot_alerts").down_revision == "031_lot_b_contract_fields"
     assert script.get_revision("031_lot_b_contract_fields").down_revision == "030_slots_unique_grid"
     assert script.get_revision("030_slots_unique_grid").down_revision == "029_rbac_modules_permissions"
     assert script.get_revision("029_rbac_modules_permissions").down_revision == "028_slots_and_bookings"
