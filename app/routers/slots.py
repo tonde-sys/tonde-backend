@@ -25,8 +25,14 @@ from app.core.deps import get_current_user
 from app.models.branch import Branch
 from app.models.slot import Slot, SlotStatus
 from app.models.user import User, UserRole
-from app.schemas.slot import SlotGenerateRequest, SlotUpdateRequest
+from app.schemas.slot import (
+    SlotGenerateRequest,
+    SlotGridGenerateRequest,
+    SlotUpdateRequest,
+)
 from app.services.rdv_serializers import branch_timezone_name, serialize_slots, slot_to_dict
+from app.services.slot_alert_service import safe_notify_slot_alerts
+from app.services.slot_explorer import explore_slots
 from app.services.slot_service import SlotService
 
 router = APIRouter()
@@ -105,6 +111,7 @@ async def _do_create_slot(
     slot = await SlotService(db).create_slot(
         org_id, branch_id, resolved_service, body, actor_id=user.id
     )
+    await safe_notify_slot_alerts(db, [slot.id])
     return {
         "success": True,
         "data": slot_to_dict(slot, timezone_name=branch_timezone_name(branch)),
@@ -125,9 +132,47 @@ async def _do_generate_slots(
     slots = await SlotService(db).generate_slots(
         org_id, branch_id, resolved_service, body, actor_id=user.id
     )
+    await safe_notify_slot_alerts(db, [s.id for s in slots])
     return {
         "success": True,
         "data": await serialize_slots(db, slots),
+        "message": f"{len(slots)} créneaux générés",
+    }
+
+
+async def _do_generate_slots_range(
+    db: AsyncSession,
+    user: User,
+    org_id: str,
+    branch_id: str,
+    service_id: str | None,
+    body: SlotGridGenerateRequest,
+) -> dict:
+    await _staff_check(db, user, org_id, branch_id, "create")
+    resolved_service = service_id or body.service_id
+    if not resolved_service:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "SERVICE_REQUIRED", "message": "service_id est requis"},
+        )
+    slots = await SlotService(db).generate_slots_range(
+        org_id, branch_id, resolved_service, body, actor_id=user.id
+    )
+    await safe_notify_slot_alerts(db, [s.id for s in slots])
+    # `data` reste une liste (comme /generate), enrichie de façon additive :
+    # un client qui ne lit que `id` fonctionne tel quel.
+    return {
+        "success": True,
+        "data": [
+            {
+                "id": s.id,
+                "date": s.date.isoformat(),
+                "start_time": s.start_time,
+                "end_time": s.end_time,
+                "capacity": s.capacity,
+            }
+            for s in slots
+        ],
         "message": f"{len(slots)} créneaux générés",
     }
 
@@ -144,7 +189,68 @@ async def _do_update_slot(
     slot = await SlotService(db).update_slot(
         org_id, slot_id, body, branch_id=branch_id, actor_id=user.id
     )
+    await safe_notify_slot_alerts(db, [slot.id])
     return {"success": True, "data": (await serialize_slots(db, [slot]))[0], "message": "Créneau mis à jour"}
+
+
+async def _do_explore_slots(
+    db: AsyncSession,
+    *,
+    q: str | None,
+    sector: str | None,
+    window: str,
+    org_ids: str | None,
+    only_published: bool,
+    limit: int,
+    offset: int,
+    org_id: str | None = None,
+) -> dict:
+    ids = [part.strip() for part in (org_ids or "").split(",") if part.strip()]
+    if org_id and org_id not in ids:
+        ids.append(org_id)
+    data = await explore_slots(
+        db,
+        q=q,
+        sector=sector,
+        window=window,
+        org_ids=ids or None,
+        only_published=only_published,
+        limit=limit,
+        offset=offset,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/slots/explorer", summary="Explorateur groupé de créneaux publiés (B1)")
+async def slots_explorer(
+    q: str | None = Query(default=None),
+    sector: str | None = Query(default=None),
+    window: str = Query(default="all"),
+    org_ids: str | None = Query(default=None),
+    only_published: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_explore_slots(db, q=q, sector=sector, window=window, org_ids=org_ids,
+                                  only_published=only_published, limit=limit, offset=offset)
+
+
+@router.get("/organizations/{org_id}/slots/explorer", include_in_schema=False)
+async def org_slots_explorer(
+    org_id: str,
+    q: str | None = Query(default=None),
+    sector: str | None = Query(default=None),
+    window: str = Query(default="all"),
+    only_published: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_explore_slots(db, q=q, sector=sector, window=window, org_ids=None,
+                                  only_published=only_published, limit=limit, offset=offset, org_id=org_id)
 
 
 async def _do_delete_slot(
@@ -261,6 +367,38 @@ async def generate_slots_legacy_alias(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     return await _do_generate_slots(db, current_user, org_id, branch_id, service_id, body)
+
+
+@router.post(
+    "/organizations/{org_id}/branches/{branch_id}/generate-range",
+    status_code=status.HTTP_201_CREATED,
+    summary="Générer une grille de créneaux sur une plage de dates / jours ouvrables",
+)
+async def generate_slot_range(
+    org_id: str,
+    branch_id: str,
+    body: SlotGridGenerateRequest,
+    service_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_generate_slots_range(db, current_user, org_id, branch_id, service_id, body)
+
+
+@router.post(
+    "/organizations/{org_id}/branches/{branch_id}/slots/generate-range",
+    status_code=status.HTTP_201_CREATED,
+    include_in_schema=False,
+)
+async def generate_slot_range_under_slots(
+    org_id: str,
+    branch_id: str,
+    body: SlotGridGenerateRequest,
+    service_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_generate_slots_range(db, current_user, org_id, branch_id, service_id, body)
 
 
 @router.get("/organizations/{org_id}/branches/{branch_id}/slots/{slot_id}", summary="Détail d'un créneau")
@@ -431,6 +569,18 @@ async def generate_service_slots_alias(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     return await _do_generate_slots(db, current_user, org_id, agency_id, service_id, body)
+
+
+@router.post("/organizations/{org_id}/agencies/{agency_id}/services/{service_id}/slots/generate-range", status_code=status.HTTP_201_CREATED, include_in_schema=False)
+async def generate_service_slots_range_alias(
+    org_id: str,
+    agency_id: str,
+    service_id: str,
+    body: SlotGridGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    return await _do_generate_slots_range(db, current_user, org_id, agency_id, service_id, body)
 
 
 @router.patch("/organizations/{org_id}/agencies/{agency_id}/slots/{slot_id}", include_in_schema=False)

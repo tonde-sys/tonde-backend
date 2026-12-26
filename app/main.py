@@ -46,6 +46,8 @@ from app.routers import (
     qape_review,
     rbac,
     rdv,
+    slot_alerts,
+    slot_rules,
     slots,
     sync,
     tickets,
@@ -256,6 +258,16 @@ app.include_router(
     rdv.router,
     prefix="/api/v1",
     tags=["📈 Stats RDV (lot B)"],
+)
+app.include_router(
+    slot_alerts.router,
+    prefix="/api/v1",
+    tags=["🔔 Alertes créneaux (lot B)"],
+)
+app.include_router(
+    slot_rules.router,
+    prefix="/api/v1",
+    tags=["📐 Règles créneaux (lot B)"],
 )
 app.include_router(
     rbac.router,
