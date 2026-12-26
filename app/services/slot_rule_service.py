@@ -199,6 +199,25 @@ class SlotRuleService:
         )
         return list(rows)
 
+    async def active_rules_for_range(
+        self, org_id: str, branch_id: str, start_date: date, end_date: date
+    ) -> list[SlotRule]:
+        """Règles actives de l'agence recouvrant [start_date, end_date] en 1 requête.
+
+        Le filtrage fin par jour / service / ressource est ensuite effectué en
+        mémoire par `filter_pairs` (aucune requête N+1 par jour de la plage).
+        """
+        rows = await self.db.scalars(
+            select(SlotRule).where(
+                SlotRule.org_id == org_id,
+                SlotRule.branch_id == branch_id,
+                SlotRule.is_active == True,  # noqa: E712
+                SlotRule.start_date <= end_date,
+                SlotRule.end_date >= start_date,
+            )
+        )
+        return list(rows)
+
     async def filter_pairs_for_date(
         self,
         org_id: str,

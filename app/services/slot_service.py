@@ -5,18 +5,25 @@ Création, génération, modification, suppression sûre, disponibilité (jour e
 plage/mois pour B-06) et listing visiteur. Aucune logique dans les routeurs.
 Isolation multi-tenant par org_id + branch_id.
 """
+import logging
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit_log import AuditAction
 from app.models.branch import Branch, Service
 from app.models.slot import ACTIVE_BOOKING_STATUSES, Booking, Slot, SlotStatus
-from app.schemas.slot import SlotGenerateRequest, SlotUpdateRequest
+from app.schemas.slot import (
+    MAX_RANGE_DAYS,
+    SlotGenerateRequest,
+    SlotGridGenerateRequest,
+    SlotUpdateRequest,
+)
 from app.services.audit_service import AuditService
 from app.services.rdv_serializers import (
     branch_timezone_name,
@@ -30,9 +37,12 @@ from app.services.rdv_serializers import (
     slot_to_dict,
 )
 
+logger = logging.getLogger(__name__)
+
 # Garde-fou : une requête ne peut pas créer des milliers de créneaux et
 # verrouiller la table (500 ≈ 8 h à 1 minute, largement au-delà du besoin).
 MAX_SLOTS_PER_REQUEST = 500
+MAX_SLOTS_PER_RANGE = 1000  # borne globale d'une génération multi-jours
 
 
 def _minutes(hhmm: str) -> int:
@@ -46,36 +56,74 @@ def _hour_label(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def _grid(data: SlotGenerateRequest) -> list[tuple[str, str]]:
-    """Découpe la plage en créneaux consécutifs de `duration_minutes`.
+def _pairs(start_time: str, end_time: str, duration_minutes: int) -> list[tuple[str, str]]:
+    """Découpe une plage horaire en créneaux consécutifs.
 
     On refuse une durée qui ne divise pas exactement la plage : tronquer
     créerait une grille silencieusement incomplète (le client croirait que
-    09:00→10:00 avec 40 min couvre toute l'heure).
+    09:00→10:00 avec 40 min couvre toute l'heure). Helper partagé par les
+    générations mono-jour et multi-jours pour garantir les mêmes règles.
     """
-    if data.date < date.today():
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            {"code": "PAST_DATE", "message": "Impossible de générer des créneaux dans le passé"},
-        )
-    start, end = _minutes(data.start_time), _minutes(data.end_time)
+    start, end = _minutes(start_time), _minutes(end_time)
     span = end - start
-    if span <= 0 or span % data.duration_minutes != 0:
+    if span <= 0 or span % duration_minutes != 0:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             {"code": "INVALID_SLOT_RANGE", "message": "Plage horaire ou durée invalide"},
         )
-    count = span // data.duration_minutes
+    count = span // duration_minutes
     if count > MAX_SLOTS_PER_REQUEST:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             {"code": "TOO_MANY_SLOTS", "message": "Trop de créneaux demandés"},
         )
     return [
-        (_hour_label(start + i * data.duration_minutes),
-         _hour_label(start + (i + 1) * data.duration_minutes))
+        (_hour_label(start + i * duration_minutes),
+         _hour_label(start + (i + 1) * duration_minutes))
         for i in range(count)
     ]
+
+
+def _grid(data: SlotGenerateRequest) -> list[tuple[str, str]]:
+    """Découpe la plage d'une génération mono-jour, en refusant le passé."""
+    if data.date < date.today():
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "PAST_DATE", "message": "Impossible de générer des créneaux dans le passé"},
+        )
+    return _pairs(data.start_time, data.end_time, data.duration_minutes)
+
+
+def _validate_range(data: SlotGridGenerateRequest) -> tuple[list[date], list[tuple[str, str]]]:
+    """Valide toute la plage AVANT la première écriture, puis retourne dates et créneaux."""
+    if data.date_to < data.date_from:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "INVALID_DATE_RANGE", "message": "date_to doit être >= date_from"},
+        )
+    if (data.date_to - data.date_from).days + 1 > MAX_RANGE_DAYS:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "RANGE_TOO_LONG", "message": "Plage limitée à 31 jours"},
+        )
+    if data.date_from < date.today():
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "PAST_DATE", "message": "Impossible de générer des créneaux dans le passé"},
+        )
+    pairs = _pairs(data.start_time, data.end_time, data.duration_minutes)
+    span = (data.date_to - data.date_from).days
+    dates = [
+        data.date_from + timedelta(days=i)
+        for i in range(span + 1)
+        if data.weekdays is None or (data.date_from + timedelta(days=i)).weekday() in data.weekdays
+    ]
+    if len(pairs) * len(dates) > MAX_SLOTS_PER_RANGE:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "TOO_MANY_SLOTS", "message": "Trop de créneaux demandés"},
+        )
+    return dates, pairs
 
 
 def _overlaps(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
@@ -314,6 +362,147 @@ class SlotService:
         for pair in allowed_pairs:
             await self.db.refresh(known[pair])
         return [known[pair] for pair in allowed_pairs if known[pair].is_active]
+
+    async def generate_slots_range(
+        self,
+        org_id: str,
+        branch_id: str,
+        service_id: str,
+        data: SlotGridGenerateRequest,
+        *,
+        actor_id: str | None = None,
+    ) -> list[Slot]:
+        """Génère la grille sur une plage de dates, en UNE transaction.
+
+        - Tout est validé avant la 1re écriture (`_validate_range`).
+        - Une seule requête pour les règles actives (Tâche 3) et une seule
+          pour les créneaux existants (aucun N+1 par jour).
+        - Filtre Tâche 3 : fériés, fermetures, horaires spéciaux et absences
+          de ressources excluent les créneaux à générer (jamais les RDV déjà
+          réservés).
+        - Un seul commit ; relecture idempotente uniquement sur conflit
+          concurrent `uq_slots_grid` ; toute autre panne DB est relancée.
+        - Retourne la grille cible complète (créée + déjà présente autorisée),
+          triée par `(date, start_time)` : une relance renvoie les mêmes IDs.
+        """
+        from app.services.slot_rule_service import SlotRuleService
+
+        dates, pairs = _validate_range(data)
+        await self._verify_service(org_id, branch_id, service_id)
+        if not dates:
+            return []
+
+        rule_svc = SlotRuleService(self.db)
+        active_rules = await rule_svc.active_rules_for_range(
+            org_id, branch_id, dates[0], dates[-1]
+        )
+        allowed_by_day: dict[date, list[tuple[str, str]]] = {
+            d: rule_svc.filter_pairs(active_rules, d, service_id, data.resource_id, pairs)
+            for d in dates
+        }
+
+        existing = list((await self.db.scalars(
+            select(Slot).where(
+                Slot.org_id == org_id,
+                Slot.branch_id == branch_id,
+                Slot.service_id == service_id,
+                Slot.date.in_(dates),
+            )
+        )).all())
+        # `uq_slots_grid` porte sur (org, branch, service, date, start_time) :
+        # la clé de déduplication doit suivre exactement cette contrainte.
+        known: dict[tuple[date, str], Slot] = {(s.date, s.start_time): s for s in existing}
+        active_ranges: dict[date, list[tuple[int, int]]] = {}
+        for s in existing:
+            if s.is_active:
+                active_ranges.setdefault(s.date, []).append((_minutes(s.start_time), _minutes(s.end_time)))
+
+        result: dict[tuple[date, str], Slot] = {}
+        created_count = 0
+        for target in dates:
+            day_ranges = active_ranges.setdefault(target, [])
+            for start, end in allowed_by_day[target]:
+                key = (target, start)
+                if key in result:
+                    continue
+                if key in known:
+                    result[key] = known[key]
+                    continue
+                cs, ce = _minutes(start), _minutes(end)
+                # Ne pas empiler une nouvelle grille sur des créneaux actifs
+                # non alignés sur le même pas (évite la double réservation).
+                if any(_overlaps(cs, ce, es, ee) for es, ee in day_ranges):
+                    continue
+                slot = Slot(
+                    id=str(uuid.uuid4()),
+                    org_id=org_id,
+                    branch_id=branch_id,
+                    service_id=service_id,
+                    date=target,
+                    start_time=start,
+                    end_time=end,
+                    capacity=data.capacity,
+                    booked_count=0,
+                    status=SlotStatus.AVAILABLE,
+                    is_active=True,
+                    published=data.published,
+                    resource_id=data.resource_id,
+                )
+                self.db.add(slot)
+                known[key] = slot
+                result[key] = slot
+                day_ranges.append((cs, ce))
+                created_count += 1
+
+        sorted_slots = sorted(result.values(), key=lambda s: (s.date, s.start_time))
+        await AuditService(self.db).log(
+            org_id=org_id,
+            action=AuditAction.SLOT_CREATED,
+            actor_id=actor_id,
+            target_type="branch",
+            target_id=branch_id,
+            extra={
+                "branch_id": branch_id,
+                "service_id": service_id,
+                "date_from": data.date_from.isoformat(),
+                "date_to": data.date_to.isoformat(),
+                "created_count": created_count,
+                "returned_count": len(sorted_slots),
+            },
+            commit=False,
+        )
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            # Seul un conflit concurrent sur uq_slots_grid est idempotent :
+            # toute autre panne DB (disque plein, timeout, FK…) doit remonter,
+            # jamais être maquillée en 201 avec une liste vide.
+            if "uq_slots_grid" not in str(exc.orig):
+                raise
+            logger.warning(
+                "Conflit concurrent sur uq_slots_grid (org=%s, branch=%s, service=%s) : relecture idempotente",
+                org_id, branch_id, service_id,
+            )
+            existing = list((await self.db.scalars(
+                select(Slot).where(
+                    Slot.org_id == org_id,
+                    Slot.branch_id == branch_id,
+                    Slot.service_id == service_id,
+                    Slot.date.in_(dates),
+                )
+            )).all())
+            return sorted(existing, key=lambda s: (s.date, s.start_time))
+        except Exception:
+            await self.db.rollback()
+            raise
+
+        refreshed: list[Slot] = []
+        for slot in sorted_slots:
+            await self.db.refresh(slot)
+            if slot.is_active:
+                refreshed.append(slot)
+        return refreshed
 
     async def update_slot(
         self,
