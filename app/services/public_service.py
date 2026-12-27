@@ -128,6 +128,7 @@ class PublicQueueService:
                 "sector": org.sector,
                 "city": org.city,
                 "logo_url": org.logo_url,
+                "description": org.description,
                 "support": {
                     "phone": org.phone,
                     "whatsapp": org.support_whatsapp,
@@ -195,6 +196,12 @@ class PublicQueueService:
                 "longitude": branch.longitude,
                 "opens_at": branch.opens_at,
                 "closes_at": branch.closes_at,
+                # Horaires par jour et présentation publique de l'agence (lot
+                # découverte) : la fiche entreprise affiche le tableau Lun–Dim
+                # et le logo sans dépendre du seul créneau global.
+                "operating_hours": branch.operating_hours,
+                "description": branch.description,
+                "logo_url": branch.logo_url,
                 # Calculé (horaires + interrupteur manuel), pas la colonne brute :
                 # une agence peut être « ouverte » à 22 h si l'admin l'a forcée.
                 "is_open": is_branch_open_now(branch),

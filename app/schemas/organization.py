@@ -122,6 +122,9 @@ class PublicOrganizationResponse(BaseModel):
     sector: str
     city: str | None = None
     logo_url: str | None = None
+    # Présentation publique de l'institution (lot découverte client), texte libre
+    # rédigé par l'institution — aucune donnée interne ou personnelle.
+    description: str | None = None
     support: PublicSupportResponse
 
 

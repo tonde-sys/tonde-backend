@@ -27,7 +27,9 @@ from tests.http_helpers import (  # noqa: F401  (fixtures importées par nom)
     api, auth, make_branch, make_org, make_service, make_user, make_world, real_redis,
 )
 
-PUBLIC_ORGANIZATION_FIELDS = {"id", "name", "sector", "city", "logo_url", "support"}
+PUBLIC_ORGANIZATION_FIELDS = {
+    "id", "name", "sector", "city", "logo_url", "description", "support",
+}
 # Bloc ajouté avec le centre d'aide (L6) : l'institution publie elle-même ces
 # coordonnées pour être joignable. Le contrat doit rester fermé — une clé en
 # plus ici serait une fuite silencieuse.
@@ -35,6 +37,7 @@ PUBLIC_SUPPORT_FIELDS = {"phone", "whatsapp", "email", "hours"}
 PUBLIC_BRANCH_FIELDS = {
     "id", "name", "address", "city", "sector", "latitude", "longitude",
     "opens_at", "closes_at", "is_open", "waiting_count",
+    "description", "logo_url", "operating_hours",
 }
 
 

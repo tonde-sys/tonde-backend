@@ -25,6 +25,7 @@ from app.services.rdv_serializers import (
     slot_local_bounds,
     slot_status_value,
 )
+from app.services.tickets.time_rules import is_branch_open_now
 
 SECTOR_GROUPS: list[set[str]] = [
     {"bank", "banque", "microfinance", "finance"},
@@ -213,8 +214,19 @@ async def explore_slots(
             "latitude": br.latitude,
             "longitude": br.longitude,
             "timezone": tz_name,
+            # Champs vitrine pour les cartes par institution et la fiche service :
+            # identité visuelle, présentation et horaires du point de service.
+            "organization_logo_url": org.logo_url,
+            "branch_logo_url": br.logo_url,
+            "organization_description": org.description,
+            "branch_description": br.description,
+            "opens_at": br.opens_at,
+            "closes_at": br.closes_at,
+            "operating_hours": br.operating_hours,
+            "is_open": is_branch_open_now(br),
             "service_id": svc.id,
             "service_name": svc.name,
+            "service_description": svc.description,
             "avg_duration_minutes": svc.avg_duration_minutes,
             "requirements": svc.requirements,
             "booking_requires_confirmation": bool(svc.booking_requires_confirmation),
