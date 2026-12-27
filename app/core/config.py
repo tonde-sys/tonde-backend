@@ -265,6 +265,25 @@ class Settings(BaseSettings):
         return ".neon.tech" in lowered or ".supabase." in lowered
 
     @staticmethod
+    def pg_ssl_connect_arg(url: str) -> bool | str | None:
+        """Valeur de ``connect_args['ssl']`` pour asyncpg selon l'URL.
+
+        ``ssl=True`` demande à asyncpg une vérification complète par le magasin
+        de CA système. Le pooler Supabase (Supavisor) présente une chaîne avec
+        une autorité privée (« self-signed certificate in certificate chain »),
+        ce qui casse le démarrage de l'app et des migrations Alembic. Avec
+        ``sslmode=require`` (et par défaut), on exige donc TLS chiffré (``"require"``)
+        sans vérification de CA ; ``sslmode=verify-full`` / ``verify-ca`` conserve
+        la vérification stricte.
+        """
+        if not Settings.url_requires_ssl(url):
+            return None
+        lowered = url.lower()
+        if "sslmode=verify-full" in lowered or "sslmode=verify-ca" in lowered:
+            return "verify-full"
+        return "require"
+
+    @staticmethod
     def adapt_url_for_asyncpg(url: str) -> str:
         """
         Retire de la query string les paramètres que seul libpq comprend.

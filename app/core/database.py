@@ -25,10 +25,11 @@ if not _database_url.startswith("sqlite"):
         max_overflow=20,      # Connexions supplémentaires si besoin
         pool_pre_ping=True,   # Remplace une connexion morte après une coupure
     )
-    if settings.url_requires_ssl(settings.DATABASE_URL):
-        # ssl=True : vérification complète du certificat serveur (CAs système).
-        # Neon présente un certificat public, la vérification passe.
-        _engine_options["connect_args"] = {"ssl": True}
+    ssl_arg = settings.pg_ssl_connect_arg(settings.DATABASE_URL)
+    if ssl_arg is not None:
+        # "require" : TLS obligatoire sans exiger une CA système (compatible pooler
+        # Supabase dont la chaîne inclut une autorité privée). "verify-full" si demandé.
+        _engine_options["connect_args"] = {"ssl": ssl_arg}
 
 engine = create_async_engine(_database_url, **_engine_options)
 

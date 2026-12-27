@@ -125,9 +125,11 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Lance les migrations avec le moteur async asyncpg."""
     connect_args: dict = {}
-    if settings.url_requires_ssl(settings.MIGRATION_URL):
+    ssl_arg = settings.pg_ssl_connect_arg(settings.MIGRATION_URL)
+    if ssl_arg is not None:
         # Neon / Supabase : TLS obligatoire, non déductible de l'URL nettoyée.
-        connect_args["ssl"] = True
+        # "require" évite l'échec de vérification CA du pooler Supabase.
+        connect_args["ssl"] = ssl_arg
 
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),

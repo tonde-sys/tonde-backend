@@ -101,6 +101,29 @@ def test_ssl_detection(url, expected):
     assert _settings().url_requires_ssl(url) is expected
 
 
+# ── Mode SSL passé à asyncpg (compatibilité pooler Supabase) ───────────────
+
+def test_supabase_pooler_uses_ssl_require_not_strict_ca_true():
+    """Le pooler Supabase a une CA privée : ssl=True échoue en CERTIFICATE_VERIFY_FAILED."""
+    url = (
+        "postgresql://postgres.ref:pwd@aws-0-eu-central-1.pooler.supabase.com:5432/postgres"
+        "?sslmode=require"
+    )
+    assert Settings.pg_ssl_connect_arg(url) == "require"
+    # Après normalisation (sslmode retiré), la détection .supabase. conserve "require".
+    settings = _settings(DATABASE_URL=url)
+    assert settings.pg_ssl_connect_arg(settings.DATABASE_URL) == "require"
+
+
+def test_verify_full_sslmode_is_respected():
+    url = "postgresql://u:p@db.ref.supabase.co:5432/postgres?sslmode=verify-full"
+    assert Settings.pg_ssl_connect_arg(url) == "verify-full"
+
+
+def test_local_db_has_no_ssl_connect_arg():
+    assert Settings.pg_ssl_connect_arg("postgresql://u:p@localhost:5432/db") is None
+
+
 # ── Séparation API / migrations ────────────────────────────────────────────
 
 def test_migration_url_falls_back_to_database_url():
